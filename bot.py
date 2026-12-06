@@ -1933,6 +1933,10 @@ async def help_parser_info_callback(update: Update, context: ContextTypes.DEFAUL
         "3) Faqat manbada aniq ko‘rsatilgan to‘g‘ri javobni qabul qiladi.\n"
         "4) Javoblar hujjat oxiridagi kalitda bo‘lsa, ularni moslashtirishga urinadi.\n"
         "5) Word jadvallari va haqiqiy PDF highlight belgilari ham tekshiriladi.\n"
+        "   Word’da bitta variant sariq bo‘yalgan, rangli, tagiga chizilgan yoki qalin bo‘lsa — shu javob.\n"
+        "   Belgilar: +B)  #B)  *B)  ✓B)  √B)  (+)B)  yoki variant oxirida  +  ✓  *  (+)\n"
+        "   Kirill harflari: А) Б) В) Г)\n"
+        "   HEMIS formati (++++ / ==== / #to‘g‘ri) va  ? savol / + to‘g‘ri / - noto‘g‘ri  formati.\n"
         "6) Noaniq savollar muammoli deb hisobotda ko‘rsatiladi.\n"
         "7) 👑 PRO da oddiy parser yetarli bo‘lmasa AI fallback ishlaydi.\n\n"
         "⚠️ Bot to‘g‘ri javobni taxmin qilmaydi.\n\n"
@@ -2297,11 +2301,11 @@ async def _run_ai_recovery(
     except ai_parser.AIParserError as exc:
         code = str(exc)
         if code == "AI_QUOTA":
-            note = "\n⚠️ Gemini bepul kvotasi hozircha tugagan yoki cheklangan."
-        elif code == "AI_NOT_CONFIGURED":
-            note = "\n⚠️ GEMINI_API_KEY sozlanmagan."
+            note = "\n⚠️ AI bepul kvotasi hozircha tugagan. Keyinroq qayta urinib ko‘ring."
+        elif code in ("AI_NOT_CONFIGURED", "AI_AUTH"):
+            note = "\n⚠️ AI kaliti (GROQ_API_KEY yoki GEMINI_API_KEY) sozlanmagan yoki noto‘g‘ri."
         elif code == "AI_MODEL_NOT_FOUND":
-            note = "\n⚠️ Mos Gemini modeli topilmadi."
+            note = "\n⚠️ Mos AI modeli topilmadi."
         else:
             note = "\n⚠️ AI parser hozir ishlamadi. Oddiy parser natijasi saqlandi."
         logging.warning("AI recovery failed: %s", code)
@@ -2532,8 +2536,12 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
             await status.edit_text(
                 "❌ Quizga tayyor savol topilmadi.\n\n"
-                "Qo‘llab-quvvatlanadigan asosiy format:\n\n"
+                "Qo‘llab-quvvatlanadigan formatlar:\n\n"
                 "1. Savol\nA) ...\nB) ...\nC) ...\nD) ...\nJavob: B\n\n"
+                "To‘g‘ri variant oldidan: +  #  *  ✓  √  (+)\n"
+                "Word’da: sariq bo‘yash, rangli, tagiga chizilgan yoki qalin variant\n"
+                "HEMIS: ++++ / ==== / #to‘g‘ri javob\n"
+                "? savol / + to‘g‘ri / - noto‘g‘ri\n\n"
                 "Bot to‘g‘ri javobni taxmin qilmaydi."
                 f"{ai_note}{pro_hint}"
             )
