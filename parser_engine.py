@@ -11,19 +11,45 @@ from docx.oxml.text.paragraph import CT_P
 from pypdf import PdfReader
 
 
+# Option labels: Latin A-J and Cyrillic А-Е (А Б В Г Д Е -> A B C D E F).
+CYR_TO_LATIN = {
+    "А": "A", "Б": "B", "В": "C", "Г": "D", "Д": "E", "Е": "F",
+    "а": "A", "б": "B", "в": "C", "г": "D", "д": "E", "е": "F",
+}
+LETTER_CLASS = r"A-Ja-jА-Еа-е"
+
+# Explicit "this option is correct" markers placed BEFORE the option label.
+LEADING_MARK = r"(?:\(\+\)|\[\+\]|[+*✓✔✅☑√#!])"
 OPTION_RE = re.compile(
-    r"^\s*[•·▪◦]?\s*([+*✓✔✅☑]?)\s*([A-Ja-j])\s*[\.\)\-:]\s*(.*?)\s*$"
+    r"^\s*[•·▪◦]?\s*(" + LEADING_MARK + r"?)\s*([" + LETTER_CLASS + r"])\s*[\.\)\-:]\s*(.*?)\s*$"
 )
 ANSWER_LINE_RE = re.compile(
-    r"^\s*(?:answer|correct\s*answer|right\s*answer|javob|javobi|to['’`ʻ]?g['’`ʻ]?ri\s*javob|"
-    r"ответ|правильный\s*ответ|верный\s*ответ)\s*[:\-]?\s*(.*?)\s*$",
+    r"^\s*(?:answer|correct\s*answer|right\s*answer|key|javob|javobi|to['’`ʻ]?g['’`ʻ]?ri\s*javob|"
+    r"ответ|правильный\s*ответ|верный\s*ответ|жавоб|тўғри\s*жавоб)\s*[:\-]?\s*(.*?)\s*$",
     re.IGNORECASE,
 )
 ANSWER_KEY_PAIR_RE = re.compile(
-    r"(?<!\d)(\d{1,5})\s*[\.\)\-:]?\s*([A-Ja-j])\b"
+    r"(?<!\d)(\d{1,5})\s*[\.\)\-:]?\s*([" + LETTER_CLASS + r"])(?![^\W\d_])"
 )
-TRAILING_CORRECT_MARKER_RE = re.compile(r"\s*([*✓✔✅☑])\s*$")
-INLINE_OPTION_RE = re.compile(r"(?<!\S)([A-Ja-j])\s*[\)\.\-:]\s*")
+# Explicit markers placed AFTER the option text. A bare "+" needs a space
+# before it so options such as "C++" are not mistaken for marked answers.
+TRAILING_CORRECT_MARKER_RE = re.compile(
+    r"(?:\s+\+|\s*(?:\(\+\)|\[\+\]|[*✓✔✅☑√])|"
+    r"\s*\((?:to['’`ʻ]?g['’`ʻ]?ri|correct|true|правильно|верно|тўғри)\))\s*$",
+    re.IGNORECASE,
+)
+INLINE_OPTION_RE = re.compile(r"(?<!\S)([" + LETTER_CLASS + r"])\s*[\)\.\-:]\s*")
+
+# Word formatting found on a line by extract_docx_text, e.g. "⟦fmt:hl,b⟧".
+FMT_TOKEN_RE = re.compile(r"\s*⟦fmt:([a-z,]+)⟧\s*$")
+# Strongest signal first. A format marks the answer only when exactly ONE
+# option of the question carries it.
+FMT_PRIORITY = ("hl", "col", "ul", "b")
+
+
+def to_latin_letter(letter: str) -> str:
+    letter = (letter or "").strip()
+    return CYR_TO_LATIN.get(letter, letter).upper()
 
 
 def normalize_text(text: str) -> str:
@@ -62,13 +88,101 @@ def _iter_docx_blocks(parent):
             yield Table(child, parent)
 
 
+_LABEL_PREFIX_RE = re.compile(
+    r"^\s*[•·▪◦]?\s*(?:\(\+\)|\[\+\]|[+*✓✔✅☑√#!])?\s*[A-Ja-jА-Еа-е]\s*[\.\)\-:]\s*"
+)
+
+
+def _run_formats(run) -> set:
+    found = set()
+    try:
+        if run.font.highlight_color is not None:
+            found.add("hl")
+    except Exception:
+        pass
+    try:
+        # Cell/paragraph shading applied directly to the run.
+        rpr = run._r.rPr
+        if rpr is not None:
+            shd = rpr.find("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}shd")
+            if shd is not None:
+                fill = shd.get("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}fill")
+                if fill and fill.lower() not in ("auto", "ffffff", "000000"):
+                    found.add("hl")
+    except Exception:
+        pass
+    try:
+        color = run.font.color
+        if color is not None and color.type is not None:
+            rgb = color.rgb
+            if rgb is None or str(rgb).upper() not in ("000000", "FFFFFF"):
+                found.add("col")
+    except Exception:
+        pass
+    try:
+        if run.font.underline:
+            found.add("ul")
+    except Exception:
+        pass
+    try:
+        if run.bold:
+            found.add("b")
+    except Exception:
+        pass
+    return found
+
+
+def _paragraph_formats(paragraph: Paragraph) -> set:
+    """
+    Formatting that covers (almost) the whole option text of a paragraph.
+    The option label itself ("B)") is ignored, because teachers often
+    highlight only the answer text.
+    """
+    text = paragraph.text or ""
+    label = _LABEL_PREFIX_RE.match(text)
+    skip = label.end() if label else 0
+
+    totals: Dict[str, int] = {}
+    counted = 0
+    pos = 0
+    for run in paragraph.runs:
+        run_text = run.text or ""
+        fmts = None
+        for ch in run_text:
+            if pos >= skip and not ch.isspace():
+                counted += 1
+                if fmts is None:
+                    fmts = _run_formats(run)
+                for f in fmts:
+                    totals[f] = totals.get(f, 0) + 1
+            pos += 1
+
+    if counted == 0:
+        return set()
+    return {f for f, n in totals.items() if n / counted >= 0.7}
+
+
+def _paragraph_line(paragraph: Paragraph) -> str:
+    value = (paragraph.text or "").strip()
+    if not value:
+        return ""
+    try:
+        fmts = _paragraph_formats(paragraph)
+    except Exception:
+        fmts = set()
+    if fmts:
+        ordered = [f for f in FMT_PRIORITY if f in fmts]
+        value += " ⟦fmt:" + ",".join(ordered) + "⟧"
+    return value
+
+
 def extract_docx_text(data: bytes) -> str:
     doc = Document(BytesIO(data))
     parts: List[str] = []
 
     for block in _iter_docx_blocks(doc):
         if isinstance(block, Paragraph):
-            value = block.text.strip()
+            value = _paragraph_line(block)
             if value:
                 parts.append(value)
             continue
@@ -86,17 +200,23 @@ def extract_docx_text(data: bytes) -> str:
                 seen_cells.add(key)
                 for inner in _iter_docx_blocks(cell):
                     if isinstance(inner, Paragraph):
-                        value = inner.text.strip()
+                        value = _paragraph_line(inner)
                         if value:
                             parts.append(value)
                     elif isinstance(inner, Table):
                         for inner_row in inner.rows:
                             for inner_cell in inner_row.cells:
-                                value = inner_cell.text.strip()
-                                if value:
-                                    parts.append(value)
+                                for para in inner_cell.paragraphs:
+                                    value = _paragraph_line(para)
+                                    if value:
+                                        parts.append(value)
 
     return normalize_text("\n".join(parts))
+
+
+def strip_format_tokens(text: str) -> str:
+    """Remove ⟦fmt:..⟧ tokens (for display or for AI evidence checks)."""
+    return re.sub(r"\s*⟦fmt:[a-z,]+⟧", "", text or "")
 
 
 def _split_inline_options(line: str) -> List[str]:
@@ -226,14 +346,149 @@ def parse_answer_key(text: str) -> Dict[int, str]:
 
     candidate = text[start:]
     for num, letter in ANSWER_KEY_PAIR_RE.findall(candidate):
-        answers[int(num)] = letter.upper()
+        answers[int(num)] = to_latin_letter(letter)
     return answers
 
 
 def _extract_answer_letters(value: str) -> List[str]:
     # Explicit letter answers: B / B, D / (C)
-    letters = [x.upper() for x in re.findall(r"\b([A-Ja-j])\b", value or "")]
+    value = strip_format_tokens(value or "")
+    letters = [
+        to_latin_letter(x)
+        for x in re.findall(r"(?<![^\W\d_])([" + LETTER_CLASS + r"])(?![^\W\d_])", value)
+    ]
     return list(dict.fromkeys(letters))
+
+
+_HEMIS_Q_SEP = re.compile(r"^\s*\+{3,}\s*$")
+_HEMIS_OPT_SEP = re.compile(r"^\s*={3,}\s*$")
+_LATIN = "ABCDEFGHIJ"
+
+
+def _canonical_block(number: int, question: str, options: List[Tuple[str, bool]]) -> List[str]:
+    lines = [f"{number}. {question.strip()}"]
+    for idx, (text, correct) in enumerate(options[:10]):
+        lines.append(("+" if correct else "") + f"{_LATIN[idx]}) {text.strip()}")
+    return lines
+
+
+def convert_hemis_format(text: str) -> Optional[str]:
+    """
+    HEMIS / university LMS format:
+        Question text
+        ====
+        #Correct option
+        ====
+        Wrong option
+        ++++
+        Next question ...
+    "#" before an option marks the correct answer.
+    """
+    lines = (text or "").split("\n")
+    q_seps = sum(1 for l in lines if _HEMIS_Q_SEP.match(l))
+    o_seps = sum(1 for l in lines if _HEMIS_OPT_SEP.match(l))
+    if q_seps < 1 or o_seps < 3:
+        return None
+
+    blocks: List[List[str]] = [[]]
+    for line in lines:
+        if _HEMIS_Q_SEP.match(line):
+            blocks.append([])
+        else:
+            blocks[-1].append(line)
+
+    out: List[str] = []
+    number = 0
+    for block in blocks:
+        parts: List[List[str]] = [[]]
+        for line in block:
+            if _HEMIS_OPT_SEP.match(line):
+                parts.append([])
+            else:
+                parts[-1].append(line)
+        parts = [" ".join(x.strip() for x in p if x.strip()) for p in parts]
+        parts = [p for p in parts if p]
+        if len(parts) < 3:
+            continue
+        number += 1
+        question = re.sub(r"^\s*\d{1,5}\s*[\.\)]\s*", "", parts[0])
+        options = []
+        for raw in parts[1:]:
+            fmt = FMT_TOKEN_RE.search(raw)
+            body = FMT_TOKEN_RE.sub("", raw).strip()
+            correct = body.startswith("#")
+            body = body.lstrip("#").strip()
+            if fmt:
+                body += " ⟦fmt:" + fmt.group(1) + "⟧"
+            options.append((body, correct))
+        out.extend(_canonical_block(number, question, options))
+    return "\n".join(out) if number else None
+
+
+_QPM_Q_RE = re.compile(r"^\s*\?\s*(\S.*)$")
+_QPM_OPT_RE = re.compile(r"^\s*([+\-])\s*(\S.*)$")
+
+
+def convert_question_plus_minus_format(text: str) -> Optional[str]:
+    """
+    Format:
+        ? Question text
+        + correct option
+        - wrong option
+        - wrong option
+    Used only when the document clearly follows it (3+ "?" questions).
+    """
+    lines = [l for l in (text or "").split("\n") if l.strip()]
+    if sum(1 for l in lines if _QPM_Q_RE.match(l)) < 3:
+        return None
+    if sum(1 for l in lines if _QPM_OPT_RE.match(l)) < 6:
+        return None
+
+    out: List[str] = []
+    number = 0
+    question: Optional[str] = None
+    options: List[Tuple[str, bool]] = []
+
+    def flush():
+        nonlocal number, question, options
+        if question is not None and len(options) >= 2:
+            number += 1
+            out.extend(_canonical_block(number, question, options))
+        question, options = None, []
+
+    for line in lines:
+        q = _QPM_Q_RE.match(line)
+        if q:
+            flush()
+            question = q.group(1)
+            continue
+        o = _QPM_OPT_RE.match(line)
+        if o and question is not None:
+            options.append((o.group(2), o.group(1) == "+"))
+            continue
+        if question is not None:
+            if options:
+                text_, flag = options[-1]
+                options[-1] = (text_ + " " + line.strip(), flag)
+            else:
+                question += " " + line.strip()
+    flush()
+    return "\n".join(out) if number else None
+
+
+def detect_block_format(text: str) -> Tuple[str, Optional[str]]:
+    """Return (format_name, converted_text) for special whole-document formats."""
+    for name, fn in (
+        ("hemis", convert_hemis_format),
+        ("savol +/-", convert_question_plus_minus_format),
+    ):
+        try:
+            converted = fn(text)
+        except Exception:
+            converted = None
+        if converted:
+            return name, converted
+    return "standart", None
 
 
 def parse_questions(text: str) -> Tuple[List[dict], List[str]]:
@@ -253,7 +508,10 @@ def parse_questions(text: str) -> Tuple[List[dict], List[str]]:
     A correct answer is never inferred from knowledge.
     """
     text = normalize_text(text)
-    answer_key = parse_answer_key(text)
+    _fmt_name, converted = detect_block_format(text)
+    if converted:
+        text = converted
+    answer_key = parse_answer_key(strip_format_tokens(text))
     key_start = _answer_key_start(text)
     parse_body = text[:key_start] if key_start >= 0 else text
     lines = preprocess_lines(parse_body)
@@ -276,6 +534,17 @@ def parse_questions(text: str) -> Tuple[List[dict], List[str]]:
 
         if not answer_letters and not answer_text and number in answer_key:
             answer_letters = [answer_key[number]]
+
+        # Word formatting (highlight / colour / underline / bold) counts only
+        # when exactly one option of this question carries it.
+        if not answer_letters and not answer_text:
+            fmts = current.get("option_fmts") or []
+            index_to_letter = {i: l for l, i in letter_to_index.items()}
+            for kind in FMT_PRIORITY:
+                marked = [i for i, f in enumerate(fmts) if kind in f]
+                if len(marked) == 1 and marked[0] in index_to_letter:
+                    answer_letters = [index_to_letter[marked[0]]]
+                    break
 
         correct_index = None
         if len(answer_letters) == 1:
@@ -318,6 +587,13 @@ def parse_questions(text: str) -> Tuple[List[dict], List[str]]:
         current_option_letter = None
 
     for line in lines:
+        fmt_match = FMT_TOKEN_RE.search(line)
+        line_fmts = set(fmt_match.group(1).split(",")) if fmt_match else set()
+        if fmt_match:
+            line = line[:fmt_match.start()].rstrip()
+            if not line:
+                continue
+
         opt_match = OPTION_RE.match(line)
         ans_match = ANSWER_LINE_RE.match(line)
         q_start = parse_question_start(line)
@@ -325,7 +601,7 @@ def parse_questions(text: str) -> Tuple[List[dict], List[str]]:
         if q_start and not opt_match:
             number, tail = q_start
             # Do not interpret compact answer-key pairs such as "1. B" as questions.
-            if len(tail) == 1 and tail.upper() in "ABCDEFGHIJ":
+            if len(tail) == 1 and to_latin_letter(tail) in "ABCDEFGHIJ":
                 continue
             save_current()
             current = {
@@ -333,6 +609,7 @@ def parse_questions(text: str) -> Tuple[List[dict], List[str]]:
                 "question": "" if is_source_header(tail) else clean_question_line(tail),
                 "options": [],
                 "letter_to_index": {},
+                "option_fmts": [],
                 "answer_letters": [],
                 "answer_text": "",
             }
@@ -355,7 +632,7 @@ def parse_questions(text: str) -> Tuple[List[dict], List[str]]:
 
         if opt_match:
             marker = opt_match.group(1)
-            letter = opt_match.group(2).upper()
+            letter = to_latin_letter(opt_match.group(2))
             option_text = opt_match.group(3).strip()
 
             if marker and letter not in current["answer_letters"]:
@@ -369,6 +646,7 @@ def parse_questions(text: str) -> Tuple[List[dict], List[str]]:
 
             current["letter_to_index"][letter] = len(current["options"])
             current["options"].append(option_text)
+            current["option_fmts"].append(line_fmts)
             current_option_letter = letter
             continue
 
