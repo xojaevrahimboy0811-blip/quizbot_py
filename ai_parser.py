@@ -20,6 +20,14 @@ AI_MAX_SCAN_PAGES = int(os.environ.get("AI_MAX_SCAN_PAGES", "50"))
 
 API_ROOT = "https://generativelanguage.googleapis.com/v1beta"
 
+# Groq (OpenAI-compatible). Used FIRST for text parsing when GROQ_API_KEY is
+# set; Gemini stays as the fallback and is still the only scanned-PDF reader.
+GROQ_API_KEY = (os.environ.get("GROQ_API_KEY") or "").strip()
+GROQ_MODEL = (os.environ.get("GROQ_MODEL") or "openai/gpt-oss-120b").strip()
+GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
+# Groq's free tier has a small tokens-per-minute budget, so send smaller pieces.
+GROQ_CHUNK_CHARS = int(os.environ.get("GROQ_CHUNK_CHARS", "6000"))
+
 # These are tried only when GEMINI_MODEL is not explicitly configured.
 # If both ever disappear, the module can discover another generateContent-capable
 # Gemini model automatically from the API, so the bot file does not need editing.
@@ -39,7 +47,7 @@ class AIParserError(RuntimeError):
 
 
 def is_configured() -> bool:
-    return bool(GEMINI_API_KEY)
+    return bool(GEMINI_API_KEY or GROQ_API_KEY)
 
 
 def _normalize_for_match(value: str) -> str:
@@ -213,9 +221,19 @@ CRITICAL RULES:
 6. Preserve the question and option wording. Only normalize whitespace and
    remove numbering/option-label punctuation from visible text.
 7. "answer_evidence" MUST be a SHORT, EXACT substring copied from SOURCE that
-   proves the marked answer (examples: "Javob: B", "+B)", "Answer: C").
-   Do not paraphrase evidence.
-8. Do not return explanatory prose outside JSON.
+   proves the marked answer (examples: "Javob: B", "+B)", "Answer: C",
+   "#Toshkent", "Toshkent ⟦fmt:hl⟧"). Do not paraphrase evidence.
+8. Word formatting is shown at the END of a line as a token such as
+   "⟦fmt:hl⟧" (hl = highlighted, col = coloured text, ul = underlined,
+   b = bold; several may be listed, e.g. "⟦fmt:hl,b⟧"). Such a token marks
+   the correct option ONLY if exactly one option of that question has it.
+   If every option (or none) has it, it is not evidence. Remove the token
+   from the option text you return.
+9. Other explicit markers that may appear: "#" or "+" before the correct
+   option, "(+)", "[+]", "√", "✓", "*" before or after it, "=" for correct
+   and "~" for wrong (Moodle style), or Cyrillic labels А Б В Г
+   (return them as A B C D).
+10. Do not return explanatory prose outside JSON.
 
 RETURN ONLY THIS JSON SHAPE:
 {{
@@ -342,6 +360,61 @@ async def _call_model(
         raise AIParserError("AI_INVALID_JSON") from exc
 
 
+async def _call_groq(client: httpx.AsyncClient, chunk: str) -> Dict[str, Any]:
+    """One extraction call to Groq's OpenAI-compatible chat endpoint."""
+    import asyncio
+
+    body: Dict[str, Any] = {
+        "model": GROQ_MODEL,
+        "messages": [{"role": "user", "content": _build_prompt(chunk)}],
+        "temperature": 0,
+        "response_format": {"type": "json_object"},
+    }
+    headers = {"Authorization": f"Bearer {GROQ_API_KEY}"}
+
+    for attempt in range(3):
+        response = await client.post(GROQ_URL, headers=headers, json=body)
+
+        if response.status_code == 429:
+            try:
+                wait = float(response.headers.get("retry-after", "0"))
+            except ValueError:
+                wait = 0.0
+            # Per-minute limit: worth a short wait. Daily limit: give up.
+            if attempt < 2 and 0 < wait <= 20:
+                await asyncio.sleep(wait + 0.5)
+                continue
+            raise AIParserError("AI_QUOTA")
+
+        if response.status_code == 400 and "response_format" in body:
+            # Some models reject JSON mode; retry with a plain request.
+            body.pop("response_format", None)
+            continue
+
+        if response.status_code in (401, 403):
+            raise AIParserError("AI_AUTH")
+        if response.status_code == 404:
+            raise AIParserError(f"MODEL_UNAVAILABLE:{GROQ_MODEL}:404")
+        if response.status_code >= 500:
+            raise AIParserError(f"AI_PROVIDER_{response.status_code}")
+        if response.status_code >= 400:
+            logging.warning("Groq error %s: %s", response.status_code, response.text[:500])
+            raise AIParserError(f"AI_PROVIDER_{response.status_code}")
+
+        data = response.json()
+        try:
+            text = data["choices"][0]["message"]["content"] or ""
+        except Exception as exc:
+            raise AIParserError("AI_EMPTY_RESPONSE") from exc
+        try:
+            return json.loads(_extract_json_text(text))
+        except Exception as exc:
+            logging.warning("Groq returned invalid JSON: %s", text[:1000])
+            raise AIParserError("AI_INVALID_JSON") from exc
+
+    raise AIParserError("AI_QUOTA")
+
+
 def _validate_item(item: Dict[str, Any], source_chunk: str) -> Tuple[Optional[dict], Optional[str]]:
     number = item.get("source_number")
     try:
@@ -350,7 +423,7 @@ def _validate_item(item: Dict[str, Any], source_chunk: str) -> Tuple[Optional[di
     except Exception:
         number = None
 
-    question = str(item.get("question") or "").strip()
+    question = re.sub(r"\s*⟦fmt:[a-z,]+⟧", "", str(item.get("question") or "")).strip()
     raw_options = item.get("options") or []
     status = str(item.get("status") or "").strip().lower()
     correct_label = item.get("correct_label")
@@ -370,7 +443,8 @@ def _validate_item(item: Dict[str, Any], source_chunk: str) -> Tuple[Optional[di
             return None, f"AI: variant tuzilishi noto‘g‘ri{f' (№{number})' if number else ''}"
 
         label = str(opt.get("label") or "").strip().upper()
-        text = str(opt.get("text") or "").strip()
+        label = {"А": "A", "Б": "B", "В": "C", "Г": "D", "Д": "E", "Е": "F"}.get(label, label)
+        text = re.sub(r"\s*⟦fmt:[a-z,]+⟧", "", str(opt.get("text") or "")).strip()
 
         if not label or len(label) > 3 or not text:
             return None, f"AI: variant ma’lumoti yetarli emas{f' (№{number})' if number else ''}"
@@ -387,6 +461,7 @@ def _validate_item(item: Dict[str, Any], source_chunk: str) -> Tuple[Optional[di
         )
 
     correct_label = str(correct_label or "").strip().upper()
+    correct_label = {"А": "A", "Б": "B", "В": "C", "Г": "D", "Д": "E", "Е": "F"}.get(correct_label, correct_label)
     if correct_label not in labels:
         return None, f"AI: to‘g‘ri javob varianti mos emas{f' (№{number})' if number else ''}"
 
@@ -455,63 +530,102 @@ async def recover_questions(
             "ai_called": False,
         }
 
+    if GROQ_API_KEY:
+        chunks = [
+            part
+            for chunk in chunks
+            for part in (_split_text(chunk, GROQ_CHUNK_CHARS) or [chunk])
+        ]
+
     timeout = httpx.Timeout(AI_TIMEOUT_SECONDS)
     recovered: List[dict] = []
     unresolved: List[str] = []
     model_used: Optional[str] = None
     successful_batches = 0
     ai_called = False
+    last_failure: Optional[AIParserError] = None
+    groq_disabled = not GROQ_API_KEY
 
     async with httpx.AsyncClient(timeout=timeout) as client:
-        models = await _candidate_models(client)
-        if not models:
-            raise AIParserError("AI_MODEL_NOT_FOUND")
-
+        gemini_models: Optional[List[str]] = None
         active_model: Optional[str] = None
 
-        for chunk_index, chunk in enumerate(chunks, start=1):
-            payload: Optional[Dict[str, Any]] = None
+        async def gemini_chunk(chunk: str) -> Tuple[Dict[str, Any], str]:
+            nonlocal gemini_models, active_model, ai_called
+            if not GEMINI_API_KEY:
+                raise AIParserError("AI_NOT_CONFIGURED")
+            if gemini_models is None:
+                gemini_models = await _candidate_models(client)
+            if not gemini_models:
+                raise AIParserError("AI_MODEL_NOT_FOUND")
+
             last_error: Optional[Exception] = None
-
             # Once one model succeeds, keep using it for later chunks.
-            try_models = [active_model] if active_model else models
+            try_models = [active_model] if active_model else list(gemini_models)
+            discovered = False
 
-            for model in [m for m in try_models if m]:
-                try:
-                    ai_called = True
-                    payload = await _call_model(client, model, chunk)
-                    active_model = model
-                    model_used = model
-                    break
-                except AIParserError as exc:
-                    last_error = exc
-                    if str(exc).startswith("MODEL_UNAVAILABLE:"):
-                        continue
-                    raise
-
-            if payload is None and not active_model:
-                # Candidate defaults may have become stale; try discovered models
-                # not already attempted.
-                discovered = await _list_generate_models(client)
-                for model in discovered:
-                    if model in models:
-                        continue
+            while True:
+                for model in [m for m in try_models if m]:
                     try:
                         ai_called = True
                         payload = await _call_model(client, model, chunk)
                         active_model = model
-                        model_used = model
-                        break
+                        return payload, model
                     except AIParserError as exc:
                         last_error = exc
                         if str(exc).startswith("MODEL_UNAVAILABLE:"):
                             continue
                         raise
+                # Every known model is retired: look up current ones once.
+                if discovered or active_model:
+                    break
+                discovered = True
+                try_models = [
+                    m for m in await _list_generate_models(client)
+                    if m not in gemini_models
+                ]
+                if not try_models:
+                    break
+
+            if isinstance(last_error, AIParserError):
+                raise last_error
+            raise AIParserError("AI_MODEL_NOT_FOUND")
+
+        for chunk_index, chunk in enumerate(chunks, start=1):
+            payload: Optional[Dict[str, Any]] = None
+            errors: List[str] = []
+
+            if not groq_disabled:
+                try:
+                    ai_called = True
+                    payload = await _call_groq(client, chunk)
+                    model_used = f"groq:{GROQ_MODEL}"
+                except AIParserError as exc:
+                    errors.append(f"groq={exc}")
+                    last_failure = exc
+                    # A missing/retired model or a bad key will not fix itself
+                    # during this upload; stop asking Groq.
+                    if str(exc).startswith(("MODEL_UNAVAILABLE", "AI_AUTH", "AI_QUOTA")):
+                        groq_disabled = True
+                    logging.warning("Groq chunk %s failed: %s", chunk_index, exc)
+
+            if payload is None and GEMINI_API_KEY:
+                try:
+                    payload, gem_model = await gemini_chunk(chunk)
+                    model_used = model_used or f"gemini:{gem_model}"
+                    if model_used.startswith("groq") and gem_model not in model_used:
+                        model_used += f" + gemini:{gem_model}"
+                except AIParserError as exc:
+                    errors.append(f"gemini={exc}")
+                    last_failure = exc
+                    logging.warning("Gemini chunk %s failed: %s", chunk_index, exc)
 
             if payload is None:
-                if last_error:
-                    raise last_error
-                raise AIParserError("AI_MODEL_NOT_FOUND")
+                # Keep going: one failed piece must not throw away the others.
+                unresolved.append(
+                    f"AI: {chunk_index}-bo‘lak o‘qilmadi ({'; '.join(errors) or 'AI mavjud emas'})"
+                )
+                continue
 
             successful_batches += 1
             raw_questions = payload.get("questions")
@@ -528,6 +642,10 @@ async def recover_questions(
                     recovered.append(ready)
                 elif warning:
                     unresolved.append(warning)
+
+    if successful_batches == 0 and last_failure is not None:
+        # Nothing worked: let the bot show the quota/config message.
+        raise last_failure
 
     # Remove duplicates created by chunk overlap or repeated source numbering.
     unique: List[dict] = []
