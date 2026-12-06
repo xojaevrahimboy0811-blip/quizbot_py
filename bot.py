@@ -2323,7 +2323,17 @@ async def _run_ai_recovery(
     merged = ai_parser.merge_questions(questions, recovered)
     remaining = _remove_recovered_warnings(warnings, recovered)
 
+    # The parser already reports its own problem questions. Do not list the
+    # same question a second time just because the AI could not fix it either.
+    parser_numbers = {
+        n for n in (_warning_number(w) for w in remaining) if n is not None
+    }
     for warning in result.get("warnings") or []:
+        ai_num = re.search(r"№\s*(\d+)", warning or "")
+        if ai_num and int(ai_num.group(1)) in parser_numbers:
+            continue
+        if parser_numbers and not ai_num:
+            continue
         if warning not in remaining:
             remaining.append(warning)
 
