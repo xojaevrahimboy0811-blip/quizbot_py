@@ -415,6 +415,22 @@ async def _call_groq(client: httpx.AsyncClient, chunk: str) -> Dict[str, Any]:
     raise AIParserError("AI_QUOTA")
 
 
+def _fix_source_number(item: Dict[str, Any], blocks: List[Tuple[Optional[int], str]]) -> None:
+    """
+    Models sometimes return 1, 2, 3... instead of the real question number.
+    Use the number of the source block that actually contains the question.
+    """
+    question = _normalize_for_match(
+        re.sub(r"\s*⟦fmt:[a-z,]+⟧", "", str(item.get("question") or ""))
+    )
+    if not question or not blocks:
+        return
+    probe = question[:60]
+    matches = [num for num, block in blocks if num is not None and probe in _normalize_for_match(block)]
+    if len(matches) == 1:
+        item["source_number"] = matches[0]
+
+
 def _validate_item(item: Dict[str, Any], source_chunk: str) -> Tuple[Optional[dict], Optional[str]]:
     number = item.get("source_number")
     try:
@@ -501,7 +517,7 @@ async def recover_questions(
     existing_questions = existing_questions or []
     parser_warnings = parser_warnings or []
 
-    if not GEMINI_API_KEY:
+    if not (GEMINI_API_KEY or GROQ_API_KEY):
         raise AIParserError("AI_NOT_CONFIGURED")
 
     recovery_text, source_mode = _select_recovery_text(
@@ -633,10 +649,12 @@ async def recover_questions(
                 unresolved.append(f"AI: {chunk_index}-bo‘lakdan savol ro‘yxati olinmadi")
                 continue
 
+            chunk_blocks = _extract_numbered_blocks(chunk)
             for item in raw_questions:
                 if not isinstance(item, dict):
                     unresolved.append("AI: noto‘g‘ri savol tuzilishi")
                     continue
+                _fix_source_number(item, chunk_blocks)
                 ready, warning = _validate_item(item, chunk)
                 if ready:
                     recovered.append(ready)
@@ -881,4 +899,3 @@ async def recover_scanned_pdf(data: bytes) -> Dict[str, Any]:
         "ai_called": bool(successful_batches),
         "source_mode": "scanned_pdf",
     }
-
