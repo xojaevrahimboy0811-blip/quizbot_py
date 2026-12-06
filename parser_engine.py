@@ -595,6 +595,16 @@ def parse_questions(text: str) -> Tuple[List[dict], List[str]]:
                 continue
 
         opt_match = OPTION_RE.match(line)
+        # The first option of a question is always A. A line such as
+        # "# E.Vohidovning ..." (question text after a "#" header) must not be
+        # read as option E.
+        if (
+            opt_match
+            and current is not None
+            and not current["options"]
+            and to_latin_letter(opt_match.group(2)) != "A"
+        ):
+            opt_match = None
         ans_match = ANSWER_LINE_RE.match(line)
         q_start = parse_question_start(line)
 
@@ -823,4 +833,3 @@ def parse_highlighted_pdf_tables(data: bytes) -> Tuple[List[dict], List[str]]:
             deduped[replacement_index] = item
 
     return deduped, warnings
-
