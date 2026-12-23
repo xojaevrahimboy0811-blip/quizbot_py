@@ -101,6 +101,7 @@ PRIVATE_COMMAND_MENU = [
     BotCommand("resume", "Pauzadagi quizni davom ettirish"),
     BotCommand("stop", "Faol quizni to‘liq to‘xtatish"),
     BotCommand("progress", "Natijalarim"),
+    BotCommand("shared", "Ulashgan testlarim va hisobotlar"),
     BotCommand("group", "Guruh quiz rejimi"),
     BotCommand("settings", "Sozlamalar"),
     BotCommand("plan", "Tarif holati"),
@@ -591,6 +592,7 @@ def main_menu() -> InlineKeyboardMarkup:
                 InlineKeyboardButton("⚙️ Sozlamalar", callback_data="menu_settings"),
             ],
             [
+                InlineKeyboardButton("📤 Ulashganlarim", callback_data="menu_shared"),
                 InlineKeyboardButton("❓ Yordam", callback_data="menu_help"),
             ],
         ]
@@ -831,7 +833,8 @@ async def _share_message(query, context, quiz_id: int, first: Optional[int] = No
         rows += [buttons[i:i + 3] for i in range(0, len(buttons), 3)]
         if first:
             rows.append([InlineKeyboardButton("📘 Butun test", callback_data=f"pshare:{quiz_id}")])
-    rows.append([InlineKeyboardButton("📊 Kim ishladi? (hisobot)", callback_data=f"pshrep:{quiz_id}")])
+    if is_owner(user.id):
+        rows.append([InlineKeyboardButton("📊 Kim ishladi? (hisobot)", callback_data=f"pshrep:{quiz_id}")])
     rows.append([InlineKeyboardButton(f"← {quiz['name'][:30]}", callback_data=f"pquiz:{quiz_id}")])
 
     await query.message.reply_text(
@@ -904,7 +907,7 @@ async def show_shared_quiz_card(update: Update, context: ContextTypes.DEFAULT_TY
         f"👤 Muallif: {author}\n\n"
         + ("Bu sizning testingiz." if own else
            "Testni olsangiz, u «📚 Testlarim»ga qo‘shiladi. Bu yangi import hisoblanmaydi.\n\n"
-           "ℹ️ Ismingiz va shu testdagi natijalaringiz test muallifiga ko‘rinadi."),
+           "ℹ️ Ismingiz va shu testdagi natijalaringiz Testchi ma’muriyatiga ko‘rinadi."),
         reply_markup=InlineKeyboardMarkup([
             [InlineKeyboardButton("▶️ Testni olish va boshlash", callback_data=cb)],
             [InlineKeyboardButton("🏠 Bosh menyu", callback_data="menu_home")],
@@ -972,16 +975,78 @@ def _person_status(p: Dict) -> str:
     return "👀 faqat ochdi"
 
 
+ADMIN_ONLY = "🔒 Bu ma’lumot faqat bot ma’muri uchun."
+
+
+async def my_shares(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """
+    📤 Ulashganlarim.
+    Ordinary users see only which tests they shared (and can share again).
+    Only the bot admin sees who solved them and how.
+    """
+    query = update.callback_query
+    if query:
+        await query.answer()
+    message = query.message if query else update.message
+    if not db.is_enabled():
+        await message.reply_text("❌ Database ulanmagan.")
+        return
+    user_id = update.effective_user.id
+    admin = is_owner(user_id)
+    try:
+        shares = await db.list_my_shares(None if admin else user_id)
+    except Exception:
+        logging.exception("Could not list shares")
+        shares = []
+    if not shares:
+        await message.reply_text(
+            ("📤 Hali hech kim test ulashmagan." if admin else
+             "📤 Siz hali hech qaysi testni ulashmagansiz.\n\n"
+             "Ulashish uchun: 📚 Testlarim → testni tanlang → 📤 Ulashish."),
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("📚 Testlarim", callback_data="menu_quizzes")],
+                [InlineKeyboardButton("🏠 Bosh menyu", callback_data="menu_home")],
+            ]),
+        )
+        return
+
+    buttons = []
+    if admin:
+        lines = ["📤 Barcha ulashilgan testlar (ma’mur)", "", "Hisobotni ko‘rish uchun testni tanlang:", ""]
+        for i, sh in enumerate(shares, 1):
+            author = _person_name({"full_name": sh.get("author_name"), "username": sh.get("author_username"),
+                                   "user_id": sh.get("owner_id")})
+            lines.append(
+                f"{i}. {sh['name']} — 👤 {author}\n"
+                f"    🔗 {sh['opens']} ochildi · 📥 {sh['saves']} oldi · ✅ {sh['finished']} ishladi"
+            )
+            buttons.append([InlineKeyboardButton(
+                f"📊 {i}. {sh['name'][:40]}", callback_data=f"pshrep:{sh['quiz_id']}"
+            )])
+    else:
+        lines = ["📤 Siz ulashgan testlar", "", "Havolani qayta yuborish uchun testni tanlang:", ""]
+        for i, sh in enumerate(shares, 1):
+            lines.append(f"{i}. {sh['name']} — {sh['question_count']} ta savol")
+            buttons.append([InlineKeyboardButton(
+                f"📤 {i}. {sh['name'][:40]}", callback_data=f"pshare:{sh['quiz_id']}"
+            )])
+    buttons.append([InlineKeyboardButton("🏠 Bosh menyu", callback_data="menu_home")])
+    await message.reply_text("\n".join(lines)[:3900], reply_markup=InlineKeyboardMarkup(buttons))
+
+
 async def share_report_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     try:
         await query.answer()
     except Exception:
         pass
+    if not is_owner(update.effective_user.id):
+        await query.message.reply_text(ADMIN_ONLY)
+        return
     quiz_id = int(query.data.split(":")[1])
     try:
-        report = await db.get_share_report(update.effective_user.id, quiz_id)
-        info = await db.get_share_for_quiz(update.effective_user.id, quiz_id)
+        report = await db.get_share_report(None, quiz_id)
+        info = await db.get_share_for_quiz(None, quiz_id)
     except Exception:
         logging.exception("Share report failed")
         report, info = None, None
@@ -1001,8 +1066,11 @@ async def share_report_callback(update: Update, context: ContextTypes.DEFAULT_TY
     opened_only = [p for p in people if not p.get("saved_at") and not p.get("starts") and not p.get("attempts")]
     avg = round(sum(p.get("last_percent") or 0 for p in finished) / len(finished)) if finished else 0
 
+    author = _person_name({"full_name": report.get("author_name"),
+                           "username": report.get("author_username"), "user_id": report.get("author_id")})
     lines = [
         f"📊 Ulashish hisoboti — {report['name']}",
+        f"👤 Ulashgan: {author}",
         "",
         f"🔗 Havola ochildi: {report['opens']} marta",
         f"👥 Qatnashchilar: {len(people)}",
@@ -1054,10 +1122,13 @@ async def share_report_callback(update: Update, context: ContextTypes.DEFAULT_TY
 
 async def share_report_excel_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
+    if not is_owner(update.effective_user.id):
+        await query.answer(ADMIN_ONLY, show_alert=True)
+        return
     await query.answer("Excel tayyorlanmoqda…")
     quiz_id = int(query.data.split(":")[1])
     try:
-        report = await db.get_share_report(update.effective_user.id, quiz_id)
+        report = await db.get_share_report(None, quiz_id)
     except Exception:
         logging.exception("Share report failed")
         report = None
@@ -1124,8 +1195,11 @@ async def share_report_excel_callback(update: Update, context: ContextTypes.DEFA
 
 async def share_notify_toggle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
+    if not is_owner(update.effective_user.id):
+        await query.answer(ADMIN_ONLY, show_alert=True)
+        return
     _, quiz_id, value = query.data.split(":")
-    ok = await db.set_share_notify(update.effective_user.id, int(quiz_id), value == "1")
+    ok = await db.set_share_notify(None, int(quiz_id), value == "1")
     await query.answer(
         ("🔔 Natija xabarlari yoqildi" if value == "1" else "🔕 Natija xabarlari o‘chirildi")
         if ok else "Sozlamani o‘zgartirib bo‘lmadi"
@@ -1134,22 +1208,27 @@ async def share_notify_toggle_callback(update: Update, context: ContextTypes.DEF
 
 async def _notify_share_owner(context, session, user_id: int, *, correct: int, total: int,
                               percent: int, section_index: int, stopped: bool) -> None:
-    """Tell the test's author that someone finished (part of) the shared test."""
+    """Tell the bot admin (not the author) that someone finished a shared test."""
     try:
         shared = db.share_code_from_filename((session or {}).get("filename") or "")
         if not shared:
             return
+        if not OWNER_TELEGRAM_ID or int(user_id) == int(OWNER_TELEGRAM_ID):
+            return
         brief = await db.get_share_brief(shared[0])
         if not brief or not brief.get("notify") or int(brief["owner_id"]) == int(user_id):
             return
+        author = _person_name({"full_name": brief.get("author_name"),
+                               "username": brief.get("author_username"), "user_id": brief.get("owner_id")})
         who = (session.get("owner_full_name") or "").strip() or "Foydalanuvchi"
         if session.get("owner_username"):
             who += f" (@{session['owner_username']})"
         part = f" ({shared[1]})" if shared[1] else ""
         state = "to‘xtatdi" if stopped else "tugatdi"
         await context.bot.send_message(
-            chat_id=int(brief["owner_id"]),
-            text=(f"📬 {who} testingizni {state}{part}\n"
+            chat_id=int(OWNER_TELEGRAM_ID),
+            text=(f"📬 {who} «{brief.get('name')}»{part} testini {state}\n"
+                  f"👤 Ulashgan: {author}\n"
                   f"📦 {section_index + 1}-bo‘lim: {correct}/{total} ({percent}%)"),
             reply_markup=InlineKeyboardMarkup([[
                 InlineKeyboardButton("📊 Hisobot", callback_data=f"pshrep:{brief['quiz_id']}"),
@@ -1322,10 +1401,12 @@ async def private_quiz_detail_callback(update: Update, context: ContextTypes.DEF
         [InlineKeyboardButton("▶️ Boshlash", callback_data=f"pload:{quiz_id}")],
         [InlineKeyboardButton("📤 Ulashish", callback_data=f"pshare:{quiz_id}")],
     ]
-    try:
-        shared_info = await db.get_share_for_quiz(update.effective_user.id, quiz_id)
-    except Exception:
-        shared_info = None
+    shared_info = None
+    if is_owner(update.effective_user.id):
+        try:
+            shared_info = await db.get_share_for_quiz(None, quiz_id)
+        except Exception:
+            shared_info = None
     if shared_info:
         rows[1].append(InlineKeyboardButton("📊 Kim ishladi?", callback_data=f"pshrep:{quiz_id}"))
     if pro:
@@ -5344,6 +5425,8 @@ def build_telegram_application() -> Application:
     app.add_handler(CallbackQueryHandler(private_share_quiz_callback, pattern=r"^pshare:\d+$"))
     app.add_handler(CallbackQueryHandler(private_share_batch_callback, pattern=r"^pshareb:\d+:\d+:\d+$"))
     app.add_handler(CallbackQueryHandler(share_report_callback, pattern=r"^pshrep:\d+$"))
+    app.add_handler(CallbackQueryHandler(my_shares, pattern=r"^menu_shared$"))
+    app.add_handler(CommandHandler("shared", my_shares))
     app.add_handler(CallbackQueryHandler(share_report_excel_callback, pattern=r"^pshxls:\d+$"))
     app.add_handler(CallbackQueryHandler(share_notify_toggle_callback, pattern=r"^pshnot:\d+:[01]$"))
     app.add_handler(CallbackQueryHandler(shared_quiz_save_callback, pattern=r"^pshsave:[A-Za-z0-9]{6,20}(?::\d+:\d+)?$"))
