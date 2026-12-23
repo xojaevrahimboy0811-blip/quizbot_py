@@ -177,6 +177,19 @@ async def init_pool() -> bool:
                 saves INTEGER NOT NULL DEFAULT 0,
                 created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             );
+
+            -- What each person did with a shared link: opened / saved / started
+            CREATE TABLE IF NOT EXISTS share_events (
+                id BIGSERIAL PRIMARY KEY,
+                code TEXT NOT NULL REFERENCES quiz_shares(code) ON DELETE CASCADE,
+                user_id BIGINT NOT NULL REFERENCES users(telegram_id) ON DELETE CASCADE,
+                event TEXT NOT NULL,
+                part TEXT,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            );
+            CREATE INDEX IF NOT EXISTS idx_share_events_code
+                ON share_events(code, created_at DESC);
+            ALTER TABLE quiz_shares ADD COLUMN IF NOT EXISTS notify BOOLEAN NOT NULL DEFAULT TRUE;
             """
         )
     logging.info("Persistent quiz database initialized.")
@@ -1261,7 +1274,7 @@ async def get_or_create_share(owner_id: int, quiz_id: int) -> Optional[str]:
     return None
 
 
-async def get_share(code: str) -> Optional[Dict[str, Any]]:
+async def get_share(code: str, viewer_id: Optional[int] = None, count_open: bool = True) -> Optional[Dict[str, Any]]:
     """Public info about a shared quiz (no questions)."""
     if not _POOL or not code:
         return None
@@ -1280,7 +1293,8 @@ async def get_share(code: str) -> Optional[Dict[str, Any]]:
         )
         if not row:
             return None
-        await conn.execute("UPDATE quiz_shares SET opens = opens + 1 WHERE code=$1", code)
+        if count_open and (viewer_id is None or int(viewer_id) != int(row["owner_id"])):
+            await conn.execute("UPDATE quiz_shares SET opens = opens + 1 WHERE code=$1", code)
     return dict(row)
 
 
@@ -1353,3 +1367,191 @@ async def save_shared_quiz(
             )
             await conn.execute("UPDATE quiz_shares SET saves = saves + 1 WHERE code=$1", code)
     return {"quiz_id": int(new_id), "name": name, "count": count, "already": False}
+
+
+async def log_share_event(code: str, user_id: int, event: str, part: Optional[str] = None) -> None:
+    if not _POOL or not code:
+        return
+    try:
+        async with _POOL.acquire() as conn:
+            await conn.execute(
+                "INSERT INTO share_events (code, user_id, event, part) VALUES ($1,$2,$3,$4)",
+                code, user_id, event, part,
+            )
+    except Exception:
+        logging.exception("Could not log share event")
+
+
+def share_code_from_filename(source_filename: str) -> Optional[Tuple[str, Optional[str]]]:
+    """'shared_AbC123xyz_31_60.quiz' -> ('AbC123xyz', '31–60')."""
+    import re as _re
+    m = _re.fullmatch(r"shared_([A-Za-z0-9]{6,20})(?:_(\d+)_(\d+))?\.quiz", source_filename or "")
+    if not m:
+        return None
+    part = f"{m.group(2)}–{m.group(3)}" if m.group(2) else None
+    return m.group(1), part
+
+
+async def get_share_report(owner_id: int, quiz_id: int) -> Optional[Dict[str, Any]]:
+    """
+    Everything the owner may see about a shared quiz: who opened it, who took
+    a copy, every finished attempt, and the questions people miss most.
+    """
+    if not _POOL:
+        return None
+    async with _POOL.acquire() as conn:
+        share = await conn.fetchrow(
+            """
+            SELECT s.code, s.opens, s.saves, s.created_at, q.name, q.question_count
+            FROM quiz_shares s JOIN quizzes q ON q.id = s.quiz_id
+            WHERE s.quiz_id=$1 AND s.owner_id=$2
+            """,
+            quiz_id, owner_id,
+        )
+        if not share:
+            return None
+        code = share["code"]
+        pattern = f"shared\\_{code}%"
+
+        people = await conn.fetch(
+            """
+            WITH copies AS (
+                SELECT id, owner_id AS user_id, name, source_filename, created_at
+                FROM quizzes
+                WHERE source_filename LIKE $1 ESCAPE '\\'
+            ),
+            ev AS (
+                SELECT user_id,
+                       MIN(created_at) FILTER (WHERE event='opened')  AS opened_at,
+                       MAX(created_at) FILTER (WHERE event='started') AS started_at,
+                       COUNT(*)        FILTER (WHERE event='started') AS starts
+                FROM share_events WHERE code=$2 GROUP BY user_id
+            ),
+            att AS (
+                SELECT c.user_id,
+                       COUNT(a.id)        AS attempts,
+                       MAX(a.percent)     AS best_percent,
+                       SUM(a.correct)     AS correct,
+                       SUM(a.wrong)       AS wrong,
+                       SUM(a.unanswered)  AS unanswered,
+                       MAX(a.created_at)  AS last_at
+                FROM copies c JOIN attempts a ON a.quiz_id = c.id
+                GROUP BY c.user_id
+            ),
+            last_att AS (
+                SELECT DISTINCT ON (c.user_id) c.user_id, a.percent AS last_percent,
+                       a.correct AS last_correct, a.total AS last_total
+                FROM copies c JOIN attempts a ON a.quiz_id = c.id
+                ORDER BY c.user_id, a.created_at DESC
+            ),
+            parts AS (
+                SELECT user_id, STRING_AGG(source_filename, ' ' ORDER BY created_at) AS files,
+                       MIN(created_at) AS saved_at
+                FROM copies GROUP BY user_id
+            ),
+            everyone AS (
+                SELECT user_id FROM ev UNION SELECT user_id FROM copies
+            )
+            SELECT e.user_id, u.full_name, u.username,
+                   ev.opened_at, p.saved_at, p.files, ev.started_at, COALESCE(ev.starts,0) AS starts,
+                   COALESCE(att.attempts,0) AS attempts, att.best_percent,
+                   la.last_percent, la.last_correct, la.last_total,
+                   COALESCE(att.correct,0) AS correct, COALESCE(att.wrong,0) AS wrong,
+                   COALESCE(att.unanswered,0) AS unanswered, att.last_at
+            FROM everyone e
+            LEFT JOIN users u   ON u.telegram_id = e.user_id
+            LEFT JOIN ev        ON ev.user_id = e.user_id
+            LEFT JOIN parts p   ON p.user_id = e.user_id
+            LEFT JOIN att       ON att.user_id = e.user_id
+            LEFT JOIN last_att la ON la.user_id = e.user_id
+            WHERE e.user_id <> $3
+            ORDER BY COALESCE(att.last_at, ev.started_at, p.saved_at, ev.opened_at) DESC NULLS LAST
+            """,
+            pattern, code, owner_id,
+        )
+
+        attempts = await conn.fetch(
+            """
+            SELECT u.full_name, u.username, c.name AS part_name, a.mode, a.section_index,
+                   a.total, a.correct, a.wrong, a.unanswered, a.percent, a.created_at
+            FROM quizzes c
+            JOIN attempts a ON a.quiz_id = c.id
+            LEFT JOIN users u ON u.telegram_id = a.user_id
+            WHERE c.source_filename LIKE $1 ESCAPE '\\' AND a.user_id <> $2
+            ORDER BY a.created_at DESC
+            LIMIT 2000
+            """,
+            pattern, owner_id,
+        )
+
+        hardest = await conn.fetch(
+            """
+            SELECT qs.source_number, LEFT(qs.question, 200) AS question,
+                   SUM(p.attempts) AS answers,
+                   SUM(p.wrong + p.unanswered) AS missed,
+                   COUNT(DISTINCT p.user_id) AS people
+            FROM quizzes c
+            JOIN question_performance p ON p.quiz_id = c.id
+            JOIN questions qs ON qs.quiz_id = c.id AND qs.position = p.question_position
+            WHERE c.source_filename LIKE $1 ESCAPE '\\' AND p.user_id <> $2
+            GROUP BY qs.source_number, LEFT(qs.question, 200)
+            HAVING SUM(p.attempts) >= 2 AND SUM(p.wrong + p.unanswered) > 0
+            ORDER BY SUM(p.wrong + p.unanswered)::float / SUM(p.attempts) DESC, SUM(p.attempts) DESC
+            LIMIT 20
+            """,
+            pattern, owner_id,
+        )
+
+    people_list = []
+    for r in people:
+        d = dict(r)
+        parts = []
+        for f in (d.pop("files") or "").split():
+            parsed = share_code_from_filename(f)
+            parts.append(parsed[1] if parsed and parsed[1] else "butun test")
+        d["parts"] = parts
+        people_list.append(d)
+
+    return {
+        "code": code,
+        "name": share["name"],
+        "question_count": int(share["question_count"] or 0),
+        "opens": int(share["opens"] or 0),
+        "saves": int(share["saves"] or 0),
+        "people": people_list,
+        "attempts": [dict(r) for r in attempts],
+        "hardest": [dict(r) for r in hardest],
+    }
+
+
+async def get_share_brief(code: str) -> Optional[Dict[str, Any]]:
+    """Owner and notification setting of a share (no counters touched)."""
+    if not _POOL or not code:
+        return None
+    async with _POOL.acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT code, quiz_id, owner_id, notify FROM quiz_shares WHERE code=$1", code
+        )
+    return dict(row) if row else None
+
+
+async def get_share_for_quiz(owner_id: int, quiz_id: int) -> Optional[Dict[str, Any]]:
+    if not _POOL:
+        return None
+    async with _POOL.acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT code, opens, saves, notify FROM quiz_shares WHERE quiz_id=$1 AND owner_id=$2",
+            quiz_id, owner_id,
+        )
+    return dict(row) if row else None
+
+
+async def set_share_notify(owner_id: int, quiz_id: int, notify: bool) -> bool:
+    if not _POOL:
+        return False
+    async with _POOL.acquire() as conn:
+        done = await conn.execute(
+            "UPDATE quiz_shares SET notify=$3 WHERE quiz_id=$1 AND owner_id=$2",
+            quiz_id, owner_id, notify,
+        )
+    return done.endswith("1")
