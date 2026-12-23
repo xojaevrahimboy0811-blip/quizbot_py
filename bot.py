@@ -28,6 +28,7 @@ from telegram import (
     BotCommandScopeAllPrivateChats,
     BotCommandScopeAllGroupChats,
     BotCommandScopeChatMember,
+    InputFile,
 )
 from telegram.ext import (
     Application,
@@ -830,6 +831,7 @@ async def _share_message(query, context, quiz_id: int, first: Optional[int] = No
         rows += [buttons[i:i + 3] for i in range(0, len(buttons), 3)]
         if first:
             rows.append([InlineKeyboardButton("📘 Butun test", callback_data=f"pshare:{quiz_id}")])
+    rows.append([InlineKeyboardButton("📊 Kim ishladi? (hisobot)", callback_data=f"pshrep:{quiz_id}")])
     rows.append([InlineKeyboardButton(f"← {quiz['name'][:30]}", callback_data=f"pquiz:{quiz_id}")])
 
     await query.message.reply_text(
@@ -869,7 +871,7 @@ async def show_shared_quiz_card(update: Update, context: ContextTypes.DEFAULT_TY
     if parsed:
         try:
             await db.ensure_user(user.id, user.username, user.full_name)
-            share = await db.get_share(parsed[0])
+            share = await db.get_share(parsed[0], viewer_id=user.id)
         except Exception:
             logging.exception("Could not open shared quiz")
     if not share:
@@ -894,12 +896,15 @@ async def show_shared_quiz_card(update: Update, context: ContextTypes.DEFAULT_TY
         "@" + share["owner_username"] if share.get("owner_username") else "foydalanuvchi"
     )
     own = int(share["owner_id"]) == int(user.id)
+    if not own:
+        await db.log_share_event(code, user.id, "opened", f"{first}–{last}" if first else None)
     await message.reply_text(
         f"📘 {share['name']}{part}\n\n"
         f"❓ Savollar: {count}\n"
         f"👤 Muallif: {author}\n\n"
         + ("Bu sizning testingiz." if own else
-           "Testni olsangiz, u «📚 Testlarim»ga qo‘shiladi. Bu yangi import hisoblanmaydi."),
+           "Testni olsangiz, u «📚 Testlarim»ga qo‘shiladi. Bu yangi import hisoblanmaydi.\n\n"
+           "ℹ️ Ismingiz va shu testdagi natijalaringiz test muallifiga ko‘rinadi."),
         reply_markup=InlineKeyboardMarkup([
             [InlineKeyboardButton("▶️ Testni olish va boshlash", callback_data=cb)],
             [InlineKeyboardButton("🏠 Bosh menyu", callback_data="menu_home")],
@@ -917,7 +922,7 @@ async def shared_quiz_save_callback(update: Update, context: ContextTypes.DEFAUL
     try:
         await db.ensure_user(user.id, user.username, user.full_name)
         if first is not None:
-            share = await db.get_share(code)
+            share = await db.get_share(code, count_open=False)
             if share:
                 last = min(last, int(share["question_count"] or 0))
         result = await db.save_shared_quiz(user.id, code, first, last)
@@ -927,6 +932,8 @@ async def shared_quiz_save_callback(update: Update, context: ContextTypes.DEFAUL
     if not result:
         await query.message.reply_text("❌ Testni olib bo‘lmadi. Havola eskirgan bo‘lishi mumkin.")
         return
+    if not result["already"]:
+        await db.log_share_event(code, user.id, "saved", f"{first}–{last}" if first else None)
     note = "📚 Bu test allaqachon Testlarimda bor." if result["already"] else "✅ Test Testlarimga qo‘shildi."
     await query.message.reply_text(
         f"{note}\n\n📘 {result['name']}\n❓ Savollar: {result['count']}",
@@ -935,6 +942,222 @@ async def shared_quiz_save_callback(update: Update, context: ContextTypes.DEFAUL
             [InlineKeyboardButton("📚 Testlarim", callback_data="menu_quizzes")],
         ]),
     )
+
+
+def _person_name(row: Dict) -> str:
+    name = (row.get("full_name") or "").strip()
+    if row.get("username"):
+        name = f"{name} (@{row['username']})" if name else f"@{row['username']}"
+    return name or f"ID {row.get('user_id', '?')}"
+
+
+def _fmt_dt(value) -> str:
+    if not value:
+        return "—"
+    try:
+        from datetime import timedelta, timezone
+        local = value.astimezone(timezone(timedelta(hours=5)))  # Toshkent vaqti
+        return local.strftime("%d.%m %H:%M")
+    except Exception:
+        return str(value)[:16]
+
+
+def _person_status(p: Dict) -> str:
+    if p.get("attempts"):
+        return "✅ ishladi"
+    if p.get("starts"):
+        return "▶️ boshladi, tugatmadi"
+    if p.get("saved_at"):
+        return "📥 oldi, boshlamadi"
+    return "👀 faqat ochdi"
+
+
+async def share_report_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    try:
+        await query.answer()
+    except Exception:
+        pass
+    quiz_id = int(query.data.split(":")[1])
+    try:
+        report = await db.get_share_report(update.effective_user.id, quiz_id)
+        info = await db.get_share_for_quiz(update.effective_user.id, quiz_id)
+    except Exception:
+        logging.exception("Share report failed")
+        report, info = None, None
+    if not report:
+        await query.message.reply_text(
+            "📊 Bu test hali ulashilmagan. Avval «📤 Ulashish» orqali havola yarating.",
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("📤 Ulashish", callback_data=f"pshare:{quiz_id}")]]
+            ),
+        )
+        return
+
+    people = report["people"]
+    finished = [p for p in people if p.get("attempts")]
+    started = [p for p in people if p.get("starts") and not p.get("attempts")]
+    saved_only = [p for p in people if p.get("saved_at") and not p.get("starts") and not p.get("attempts")]
+    opened_only = [p for p in people if not p.get("saved_at") and not p.get("starts") and not p.get("attempts")]
+    avg = round(sum(p.get("last_percent") or 0 for p in finished) / len(finished)) if finished else 0
+
+    lines = [
+        f"📊 Ulashish hisoboti — {report['name']}",
+        "",
+        f"🔗 Havola ochildi: {report['opens']} marta",
+        f"👥 Qatnashchilar: {len(people)}",
+        f"✅ Ishlaganlar: {len(finished)}   ▶️ Tugatmagan: {len(started)}",
+        f"📥 Olib, boshlamagan: {len(saved_only)}   👀 Faqat ochgan: {len(opened_only)}",
+    ]
+    if finished:
+        lines.append(f"🎯 O‘rtacha natija (oxirgi urinish): {avg}%")
+    if people:
+        lines += ["", "👤 Qatnashchilar (oxirgi faollik bo‘yicha):"]
+        for i, p in enumerate(people[:25], 1):
+            parts = ", ".join(p.get("parts") or []) or "—"
+            if p.get("attempts"):
+                res = (f"{p.get('last_correct') or 0}/{p.get('last_total') or 0} ({p.get('last_percent') or 0}%), "
+                       f"eng yaxshi {p.get('best_percent') or 0}%, urinish: {p['attempts']}")
+                when = _fmt_dt(p.get("last_at"))
+            else:
+                res = _person_status(p)
+                when = _fmt_dt(p.get("started_at") or p.get("saved_at") or p.get("opened_at"))
+            lines.append(f"{i}. {_person_name(p)} — {res} · {parts} · {when}")
+        if len(people) > 25:
+            lines.append(f"… yana {len(people) - 25} kishi (to‘liq ro‘yxat Excel faylda)")
+    if report["hardest"]:
+        lines += ["", "❗ Eng ko‘p xato qilingan savollar:"]
+        for h in report["hardest"][:5]:
+            rate = round(100 * int(h["missed"]) / max(1, int(h["answers"])))
+            num = f"№{h['source_number']}" if h.get("source_number") else "Savol"
+            lines.append(f"• {num}: {rate}% xato ({h['people']} kishi) — {h['question'][:70]}")
+    if not people:
+        lines += ["", "Hali hech kim havolani ochmagan."]
+
+    text = "\n".join(lines)
+    if len(text) > 3900:
+        text = text[:3900] + "\n…"
+    notify_on = bool(info and info.get("notify"))
+    await query.message.reply_text(
+        text,
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("📥 Excel hisobot", callback_data=f"pshxls:{quiz_id}"),
+             InlineKeyboardButton("🔄 Yangilash", callback_data=f"pshrep:{quiz_id}")],
+            [InlineKeyboardButton(
+                "🔕 Natija xabarlarini o‘chirish" if notify_on else "🔔 Natija xabarlarini yoqish",
+                callback_data=f"pshnot:{quiz_id}:{0 if notify_on else 1}",
+            )],
+            [InlineKeyboardButton(f"← {report['name'][:30]}", callback_data=f"pquiz:{quiz_id}")],
+        ]),
+    )
+
+
+async def share_report_excel_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer("Excel tayyorlanmoqda…")
+    quiz_id = int(query.data.split(":")[1])
+    try:
+        report = await db.get_share_report(update.effective_user.id, quiz_id)
+    except Exception:
+        logging.exception("Share report failed")
+        report = None
+    if not report:
+        await query.message.reply_text("❌ Hisobotni tayyorlab bo‘lmadi.")
+        return
+
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill
+
+    wb = Workbook()
+    head_font, head_fill = Font(bold=True, color="FFFFFF"), PatternFill("solid", fgColor="2F5597")
+
+    def sheet(ws, header, rows, widths):
+        ws.append(header)
+        for c in ws[1]:
+            c.font, c.fill = head_font, head_fill
+        for r in rows:
+            ws.append(r)
+        for i, w in enumerate(widths, 1):
+            ws.column_dimensions[chr(64 + i)].width = w
+        ws.freeze_panes = "A2"
+
+    ws = wb.active
+    ws.title = "Qatnashchilar"
+    sheet(ws,
+          ["Ism", "Holat", "Qism", "Ochgan", "Olgan", "Oxirgi boshlash", "Urinishlar",
+           "Oxirgi natija %", "Eng yaxshi %", "To‘g‘ri (jami)", "Xato (jami)", "Javobsiz (jami)",
+           "Oxirgi faollik"],
+          [[_person_name(p), _person_status(p), ", ".join(p.get("parts") or []),
+            _fmt_dt(p.get("opened_at")), _fmt_dt(p.get("saved_at")), _fmt_dt(p.get("started_at")),
+            p.get("attempts", 0), p.get("last_percent"), p.get("best_percent"),
+            p.get("correct", 0), p.get("wrong", 0), p.get("unanswered", 0), _fmt_dt(p.get("last_at"))]
+           for p in report["people"]],
+          [32, 24, 18, 13, 13, 15, 11, 15, 13, 14, 12, 15, 15])
+
+    ws2 = wb.create_sheet("Urinishlar")
+    sheet(ws2,
+          ["Ism", "Test / qism", "Bo‘lim", "Savollar", "To‘g‘ri", "Xato", "Javobsiz", "Natija %", "Sana"],
+          [[_person_name(a), a.get("part_name"),
+            (a["section_index"] + 1) if a.get("section_index") is not None else "",
+            a["total"], a["correct"], a["wrong"], a["unanswered"], a["percent"], _fmt_dt(a["created_at"])]
+           for a in report["attempts"]],
+          [32, 34, 9, 10, 9, 8, 10, 10, 14])
+
+    ws3 = wb.create_sheet("Qiyin savollar")
+    sheet(ws3,
+          ["Savol №", "Savol", "Javoblar soni", "Xato/javobsiz", "Xato %", "Kishilar"],
+          [[h.get("source_number"), h["question"], int(h["answers"]), int(h["missed"]),
+            round(100 * int(h["missed"]) / max(1, int(h["answers"]))), int(h["people"])]
+           for h in report["hardest"]],
+          [9, 80, 14, 14, 9, 10])
+
+    buf = BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    safe = re.sub(r"[^\w\- ]+", "", report["name"])[:40].strip() or "test"
+    await context.bot.send_document(
+        chat_id=update.effective_chat.id,
+        document=InputFile(buf, filename=f"{safe} - hisobot.xlsx"),
+        caption=f"📊 {report['name']} — ulashish hisoboti",
+    )
+
+
+async def share_notify_toggle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    _, quiz_id, value = query.data.split(":")
+    ok = await db.set_share_notify(update.effective_user.id, int(quiz_id), value == "1")
+    await query.answer(
+        ("🔔 Natija xabarlari yoqildi" if value == "1" else "🔕 Natija xabarlari o‘chirildi")
+        if ok else "Sozlamani o‘zgartirib bo‘lmadi"
+    )
+
+
+async def _notify_share_owner(context, session, user_id: int, *, correct: int, total: int,
+                              percent: int, section_index: int, stopped: bool) -> None:
+    """Tell the test's author that someone finished (part of) the shared test."""
+    try:
+        shared = db.share_code_from_filename((session or {}).get("filename") or "")
+        if not shared:
+            return
+        brief = await db.get_share_brief(shared[0])
+        if not brief or not brief.get("notify") or int(brief["owner_id"]) == int(user_id):
+            return
+        who = (session.get("owner_full_name") or "").strip() or "Foydalanuvchi"
+        if session.get("owner_username"):
+            who += f" (@{session['owner_username']})"
+        part = f" ({shared[1]})" if shared[1] else ""
+        state = "to‘xtatdi" if stopped else "tugatdi"
+        await context.bot.send_message(
+            chat_id=int(brief["owner_id"]),
+            text=(f"📬 {who} testingizni {state}{part}\n"
+                  f"📦 {section_index + 1}-bo‘lim: {correct}/{total} ({percent}%)"),
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton("📊 Hisobot", callback_data=f"pshrep:{brief['quiz_id']}"),
+                InlineKeyboardButton("🔕 O‘chirish", callback_data=f"pshnot:{brief['quiz_id']}:0"),
+            ]]),
+        )
+    except Exception:
+        logging.exception("Could not notify share owner")
 
 
 async def home_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1099,6 +1322,12 @@ async def private_quiz_detail_callback(update: Update, context: ContextTypes.DEF
         [InlineKeyboardButton("▶️ Boshlash", callback_data=f"pload:{quiz_id}")],
         [InlineKeyboardButton("📤 Ulashish", callback_data=f"pshare:{quiz_id}")],
     ]
+    try:
+        shared_info = await db.get_share_for_quiz(update.effective_user.id, quiz_id)
+    except Exception:
+        shared_info = None
+    if shared_info:
+        rows[1].append(InlineKeyboardButton("📊 Kim ishladi?", callback_data=f"pshrep:{quiz_id}"))
     if pro:
         rows += [
             [InlineKeyboardButton("🧠 Zaif savollar", callback_data=f"pweak:{quiz_id}"),
@@ -1547,6 +1776,10 @@ async def private_load_saved_callback(update: Update, context: ContextTypes.DEFA
     if not quiz:
         await query.message.reply_text("❌ Test topilmadi yoki sizga tegishli emas.")
         return
+
+    shared = db.share_code_from_filename(quiz.get("source_filename") or "")
+    if shared:
+        await db.log_share_event(shared[0], update.effective_user.id, "started", shared[1])
 
     prefs = await effective_preferences(update.effective_user.id)
     USER_DATA[update.effective_user.id] = {
@@ -3820,6 +4053,12 @@ async def finish_group(chat_id: int, user_id: int, context: ContextTypes.DEFAULT
             )
         except Exception:
             logging.exception("Could not save private attempt")
+        if not active.get("review_mode"):
+            await _notify_share_owner(
+                context, session, user_id,
+                correct=correct, total=total, percent=percent,
+                section_index=group_index, stopped=bool(stopped_reason),
+            )
 
     buttons = [
         [
@@ -5104,6 +5343,9 @@ def build_telegram_application() -> Application:
     app.add_handler(CallbackQueryHandler(private_duplicate_quiz_callback, pattern=r"^pduplicate:\d+$"))
     app.add_handler(CallbackQueryHandler(private_share_quiz_callback, pattern=r"^pshare:\d+$"))
     app.add_handler(CallbackQueryHandler(private_share_batch_callback, pattern=r"^pshareb:\d+:\d+:\d+$"))
+    app.add_handler(CallbackQueryHandler(share_report_callback, pattern=r"^pshrep:\d+$"))
+    app.add_handler(CallbackQueryHandler(share_report_excel_callback, pattern=r"^pshxls:\d+$"))
+    app.add_handler(CallbackQueryHandler(share_notify_toggle_callback, pattern=r"^pshnot:\d+:[01]$"))
     app.add_handler(CallbackQueryHandler(shared_quiz_save_callback, pattern=r"^pshsave:[A-Za-z0-9]{6,20}(?::\d+:\d+)?$"))
     app.add_handler(CallbackQueryHandler(private_reset_stats_callback, pattern=r"^presetstats:\d+$"))
     app.add_handler(CallbackQueryHandler(private_reset_stats_yes_callback, pattern=r"^presetstatsyes:\d+$"))
