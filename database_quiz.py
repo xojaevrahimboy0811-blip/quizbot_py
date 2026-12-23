@@ -8,8 +8,21 @@ try:
 except ImportError:
     asyncpg = None
 
-DATABASE_URL = os.environ.get("DATABASE_URL")
+DATABASE_URL = (os.environ.get("DATABASE_URL") or "").strip() or None
 _POOL = None
+
+
+def _clean_dsn(dsn: str) -> str:
+    """Drop URL options asyncpg does not understand (Neon adds
+    channel_binding=require, which asyncpg would send to Postgres as an
+    unknown server setting and fail to connect)."""
+    from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
+
+    parts = urlsplit(dsn)
+    query = [(k, v) for k, v in parse_qsl(parts.query) if k != "channel_binding"]
+    if not any(k == "sslmode" for k, _ in query) and "neon.tech" in parts.netloc:
+        query.append(("sslmode", "require"))
+    return urlunsplit(parts._replace(query=urlencode(query)))
 
 
 async def init_pool() -> bool:
@@ -22,10 +35,16 @@ async def init_pool() -> bool:
         return False
 
     _POOL = await asyncpg.create_pool(
-        dsn=DATABASE_URL,
-        min_size=1,
+        dsn=_clean_dsn(DATABASE_URL),
+        # Neon: keep no idle connection open, so the free compute can
+        # scale to zero and not burn the monthly CU-hours.
+        min_size=0,
         max_size=5,
+        max_inactive_connection_lifetime=60,
         command_timeout=60,
+        # Neon "-pooler" URLs run through PgBouncer, which breaks
+        # asyncpg's prepared-statement cache.
+        statement_cache_size=0 if "-pooler" in DATABASE_URL else 100,
     )
 
     async with _POOL.acquire() as conn:
@@ -148,6 +167,16 @@ async def init_pool() -> bool:
                 ON question_performance(user_id, quiz_id, last_seen_at DESC);
             CREATE INDEX IF NOT EXISTS idx_question_bookmarks_quiz
                 ON question_bookmarks(user_id, quiz_id, created_at DESC);
+
+            -- Share links: t.me/<bot>?start=q_<code>
+            CREATE TABLE IF NOT EXISTS quiz_shares (
+                code TEXT PRIMARY KEY,
+                quiz_id BIGINT NOT NULL UNIQUE REFERENCES quizzes(id) ON DELETE CASCADE,
+                owner_id BIGINT NOT NULL REFERENCES users(telegram_id) ON DELETE CASCADE,
+                opens INTEGER NOT NULL DEFAULT 0,
+                saves INTEGER NOT NULL DEFAULT 0,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            );
             """
         )
     logging.info("Persistent quiz database initialized.")
@@ -1190,3 +1219,137 @@ async def get_quiz_progress_trend(user_id: int, quiz_id: int) -> Dict[str, Any]:
         "first_sample": len(first_values),
         **buckets,
     }
+
+
+# ---------------------------------------------------------------------------
+# Sharing a quiz with other people
+# ---------------------------------------------------------------------------
+
+def _new_share_code() -> str:
+    import secrets
+    # 10 url-safe characters; deep-link payloads allow A-Z a-z 0-9 _ -
+    return secrets.token_urlsafe(8)[:10].replace("-", "x").replace("_", "y")
+
+
+async def get_or_create_share(owner_id: int, quiz_id: int) -> Optional[str]:
+    """Return the quiz's share code, creating one the first time."""
+    if not _POOL:
+        return None
+    async with _POOL.acquire() as conn:
+        owned = await conn.fetchval(
+            "SELECT 1 FROM quizzes WHERE id=$1 AND owner_id=$2", quiz_id, owner_id
+        )
+        if not owned:
+            return None
+        code = await conn.fetchval("SELECT code FROM quiz_shares WHERE quiz_id=$1", quiz_id)
+        if code:
+            return str(code)
+        for _ in range(5):
+            code = _new_share_code()
+            try:
+                await conn.execute(
+                    "INSERT INTO quiz_shares (code, quiz_id, owner_id) VALUES ($1,$2,$3)",
+                    code, quiz_id, owner_id,
+                )
+                return code
+            except asyncpg.UniqueViolationError:
+                existing = await conn.fetchval(
+                    "SELECT code FROM quiz_shares WHERE quiz_id=$1", quiz_id
+                )
+                if existing:
+                    return str(existing)
+    return None
+
+
+async def get_share(code: str) -> Optional[Dict[str, Any]]:
+    """Public info about a shared quiz (no questions)."""
+    if not _POOL or not code:
+        return None
+    async with _POOL.acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            SELECT s.code, s.quiz_id, s.owner_id, s.opens, s.saves,
+                   q.name, q.question_count,
+                   u.full_name AS owner_name, u.username AS owner_username
+            FROM quiz_shares s
+            JOIN quizzes q ON q.id = s.quiz_id
+            LEFT JOIN users u ON u.telegram_id = s.owner_id
+            WHERE s.code=$1
+            """,
+            code,
+        )
+        if not row:
+            return None
+        await conn.execute("UPDATE quiz_shares SET opens = opens + 1 WHERE code=$1", code)
+    return dict(row)
+
+
+async def save_shared_quiz(
+    user_id: int, code: str, first: Optional[int] = None, last: Optional[int] = None
+) -> Optional[Dict[str, Any]]:
+    """
+    Copy a shared quiz - or only questions first..last of it - into the
+    user's own library (once per user and range). A shared copy never counts
+    as a new import. Returns {"quiz_id", "name", "count", "already": bool}.
+    """
+    if not _POOL:
+        return None
+    ranged = first is not None and last is not None
+    source_filename = f"shared_{code}_{first}_{last}.quiz" if ranged else f"shared_{code}.quiz"
+    async with _POOL.acquire() as conn:
+        async with conn.transaction():
+            share = await conn.fetchrow(
+                """
+                SELECT s.quiz_id, s.owner_id, q.name, q.question_count
+                FROM quiz_shares s JOIN quizzes q ON q.id = s.quiz_id
+                WHERE s.code=$1
+                """,
+                code,
+            )
+            if not share:
+                return None
+            total = int(share["question_count"] or 0)
+            if ranged and not (1 <= first <= last <= max(total, 1)):
+                return None
+
+            if int(share["owner_id"]) == int(user_id):
+                return {"quiz_id": int(share["quiz_id"]), "name": share["name"],
+                        "count": total, "already": True}
+
+            existing = await conn.fetchrow(
+                "SELECT id, name, question_count FROM quizzes WHERE owner_id=$1 AND source_filename=$2",
+                user_id, source_filename,
+            )
+            if existing:
+                return {"quiz_id": int(existing["id"]), "name": existing["name"],
+                        "count": int(existing["question_count"] or 0), "already": True}
+
+            lo, hi = (first, last) if ranged else (1, max(total, 1) + 100000)
+            count = int(await conn.fetchval(
+                "SELECT COUNT(*) FROM questions WHERE quiz_id=$1 AND position BETWEEN $2 AND $3",
+                int(share["quiz_id"]), lo, hi,
+            ) or 0)
+            if count == 0:
+                return None
+            name = f"{share['name']} ({first}–{last})" if ranged else share["name"]
+
+            new_id = await conn.fetchval(
+                """
+                INSERT INTO quizzes (owner_id, name, source_filename, question_count)
+                VALUES ($1,$2,$3,$4) RETURNING id
+                """,
+                user_id, name, source_filename, count,
+            )
+            await conn.execute(
+                """
+                INSERT INTO questions
+                    (quiz_id, position, source_number, question, options, correct_index)
+                SELECT $1, ROW_NUMBER() OVER (ORDER BY position), source_number,
+                       question, options, correct_index
+                FROM questions
+                WHERE quiz_id=$2 AND position BETWEEN $3 AND $4
+                """,
+                new_id, int(share["quiz_id"]), lo, hi,
+            )
+            await conn.execute("UPDATE quiz_shares SET saves = saves + 1 WHERE code=$1", code)
+    return {"quiz_id": int(new_id), "name": name, "count": count, "already": False}
