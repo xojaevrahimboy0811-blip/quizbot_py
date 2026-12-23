@@ -25,7 +25,7 @@ OPTION_RE = re.compile(
 )
 ANSWER_LINE_RE = re.compile(
     r"^\s*(?:answer|correct\s*answer|right\s*answer|key|javob|javobi|to['’`ʻ]?g['’`ʻ]?ri\s*javob|"
-    r"ответ|правильный\s*ответ|верный\s*ответ|жавоб|тўғри\s*жавоб)\s*[:\-]?\s*(.*?)\s*$",
+    r"ответ|правильный\s*ответ|верный\s*ответ|жавоб|тўғри\s*жавоб)(?![^\W\d_])\s*[:\-]?\s*(.*?)\s*$",
     re.IGNORECASE,
 )
 ANSWER_KEY_PAIR_RE = re.compile(
@@ -226,6 +226,16 @@ def _split_inline_options(line: str) -> List[str]:
     Requiring two labels avoids splitting ordinary prose containing "A.".
     """
     matches = list(INLINE_OPTION_RE.finditer(line or ""))
+    # "E.Fromm", "J.Ferrer": an initial glued to a name is not an option label.
+    matches = [
+        m for m in matches
+        if not (
+            m.group(0).rstrip().endswith(".")
+            and m.end() < len(line)
+            and not m.group(0)[-1:].isspace()
+            and line[m.end():m.end() + 1].isalpha()
+        )
+    ]
     if len(matches) < 2:
         return [line]
 
@@ -291,7 +301,9 @@ def parse_question_start(line: str) -> Optional[Tuple[int, str]]:
 
 def is_source_header(text: str) -> bool:
     cleaned = re.sub(r"^\s*#\s*", "", text or "").strip().lower()
-    return cleaned.startswith(("manba", "source", "источник"))
+    # Only a real header such as "Manba: Quronov D. ..." — not question text
+    # that merely starts with the word, e.g. "Manbaning asosiy qoidalari...".
+    return bool(re.match(r"^(?:manba|source|источник)\s*[:\-–]", cleaned))
 
 
 def clean_question_line(line: str) -> str:
@@ -307,23 +319,34 @@ def _norm(value: str) -> str:
     return re.sub(r"\s+", " ", value).strip()
 
 
+_KEY_HEADING_RE = re.compile(
+    r"^[ \t]*[#*•\-]*[ \t]*(?:answer[ \t]*key|answers|javoblar(?:[ \t]*kaliti)?|javob[ \t]*kaliti|"
+    r"to['’`ʻ‘]?g['’`ʻ‘]?ri[ \t]*javoblar(?:[ \t]*kaliti)?|kalit(?:lar)?|test[ \t]*kaliti|"
+    r"ответы|ключ[ \t]*ответов|правильные[ \t]*ответы)[ \t]*[:\-–]?[ \t]*(?P<rest>[^\n]*)$",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
 def _answer_key_start(text: str) -> int:
-    lower = (text or "").lower()
-    anchors = [
-        "answer key",
-        "answers",
-        "javoblar",
-        "javob kaliti",
-        "to'g'ri javoblar",
-        "to‘g‘ri javoblar",
-        "ответы",
-        "ключ ответов",
-        "правильные ответы",
-    ]
-    starts = [lower.rfind(anchor) for anchor in anchors]
-    start = max(starts) if starts else -1
+    """
+    Start of a global answer-key section ("Javoblar: 1-B 2-C ...").
+
+    The heading must be a line of its own (or be followed only by key pairs).
+    The word alone is not enough: an option such as "D) Barcha javoblar
+    to‘g‘ri" must never cut off the rest of the test.
+    """
+    text = text or ""
+    best = -1
+    for match in _KEY_HEADING_RE.finditer(text):
+        rest = match.group("rest") or ""
+        leftover = ANSWER_KEY_PAIR_RE.sub("", rest)
+        if re.sub(r"[\s,;.\-–:]+", "", leftover):
+            continue  # heading followed by ordinary words: not a key
+        if len(ANSWER_KEY_PAIR_RE.findall(text[match.start():])) < 2:
+            continue
+        best = match.start()
     # Treat it as a global answer-key section only when it is in the latter half.
-    return start if start >= max(0, len(text) // 2) else -1
+    return best if best >= max(0, len(text) // 2) else -1
 
 
 def parse_answer_key(text: str) -> Dict[int, str]:
@@ -355,7 +378,10 @@ def _extract_answer_letters(value: str) -> List[str]:
     value = strip_format_tokens(value or "")
     letters = [
         to_latin_letter(x)
-        for x in re.findall(r"(?<![^\W\d_])([" + LETTER_CLASS + r"])(?![^\W\d_])", value)
+        # Apostrophes count as letters here, so the "g" in "to‘g‘ri" is not an answer.
+        for x in re.findall(
+            r"(?<![^\W\d_'‘’ʻ`])([" + LETTER_CLASS + r"])(?![^\W\d_'‘’ʻ`])", value
+        )
     ]
     return list(dict.fromkeys(letters))
 
@@ -664,6 +690,15 @@ def parse_questions(text: str) -> Tuple[List[dict], List[str]]:
         # continues the question text.
         if current_option_letter and current["options"]:
             addition = clean_question_line(line)
+            # A long option wrapped onto the next line can carry its marker
+            # there: "... falsafiy\n antropologiya   +".
+            trailing = TRAILING_CORRECT_MARKER_RE.search(addition or "")
+            if trailing:
+                addition = addition[:trailing.start()].rstrip()
+                if current_option_letter not in current["answer_letters"]:
+                    current["answer_letters"].append(current_option_letter)
+            if line_fmts and current.get("option_fmts"):
+                current["option_fmts"][-1] = set(current["option_fmts"][-1]) | line_fmts
             if addition:
                 if current["options"][-1]:
                     current["options"][-1] += " " + addition
@@ -833,3 +868,4 @@ def parse_highlighted_pdf_tables(data: bytes) -> Tuple[List[dict], List[str]]:
             deduped[replacement_index] = item
 
     return deduped, warnings
+
