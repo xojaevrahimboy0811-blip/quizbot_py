@@ -747,10 +747,194 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception:
             pass
 
+    payload = (context.args[0] if getattr(context, "args", None) else "") or ""
+    if payload.startswith("q_") and not is_group_chat(chat):
+        await show_shared_quiz_card(update, context, payload[2:])
+        return
+
     if is_group_chat(chat):
         await send_group_home(update.message)
     else:
         await send_home(update.message)
+
+
+# ---------------------------------------------------------------------------
+# Sharing a quiz: owner gets a link, anyone who opens it gets their own copy.
+# ---------------------------------------------------------------------------
+
+def _share_link(bot_username: str, code: str, first: Optional[int] = None, last: Optional[int] = None) -> str:
+    suffix = f"_{first}_{last}" if first and last else ""
+    return f"https://t.me/{bot_username}?start=q_{code}{suffix}"
+
+
+def _share_batches(total: int) -> List[Tuple[int, int]]:
+    """Ready-made pieces for sharing: 30 questions each, at most 12 pieces."""
+    if total <= 30:
+        return []
+    size = 30
+    while ceil(total / size) > 12:
+        size += 10
+    return [(a, min(a + size - 1, total)) for a in range(1, total + 1, size)]
+
+
+def _parse_share_payload(payload: str) -> Optional[Tuple[str, Optional[int], Optional[int]]]:
+    m = re.fullmatch(r"([A-Za-z0-9]{6,20})(?:_(\d{1,5})_(\d{1,5}))?", payload or "")
+    if not m:
+        return None
+    first = int(m.group(2)) if m.group(2) else None
+    last = int(m.group(3)) if m.group(3) else None
+    if first is not None and (first < 1 or last < first):
+        return None
+    return m.group(1), first, last
+
+
+async def _share_message(query, context, quiz_id: int, first: Optional[int] = None, last: Optional[int] = None):
+    if not db.is_enabled():
+        await query.message.reply_text("❌ Database ulanmagan, ulashib bo‘lmaydi.")
+        return
+    user = query.from_user
+    try:
+        await db.ensure_user(user.id, user.username, user.full_name)
+        code = await db.get_or_create_share(user.id, quiz_id)
+        quiz = await db.load_quiz(user.id, quiz_id) if code else None
+    except Exception:
+        logging.exception("Could not create share link")
+        code, quiz = None, None
+    if not code or not quiz:
+        await query.message.reply_text("❌ Ulashish havolasini yaratib bo‘lmadi.")
+        return
+
+    from urllib.parse import quote
+
+    total = len(quiz["questions"])
+    if first is not None:
+        last = min(last, total)
+        if first > last:
+            await query.message.reply_text("❌ Bunday bo‘lim yo‘q.")
+            return
+    part = f" ({first}–{last})" if first else ""
+    count = (last - first + 1) if first else total
+    link = _share_link(context.bot.username, code, first, last)
+    share_text = f"📘 «{quiz['name']}»{part} — {count} ta savollik test. Ishlab ko‘ring!"
+    share_url = f"https://t.me/share/url?url={quote(link, safe='')}&text={quote(share_text, safe='')}"
+
+    rows = [[InlineKeyboardButton(
+        "📤 Shu bo‘limni yuborish" if first else "📤 Butun testni yuborish", url=share_url
+    )]]
+    batches = _share_batches(total)
+    if batches:
+        buttons = [
+            InlineKeyboardButton(f"📦 {a}–{b}", callback_data=f"pshareb:{quiz_id}:{a}:{b}")
+            for a, b in batches
+        ]
+        rows += [buttons[i:i + 3] for i in range(0, len(buttons), 3)]
+        if first:
+            rows.append([InlineKeyboardButton("📘 Butun test", callback_data=f"pshare:{quiz_id}")])
+    rows.append([InlineKeyboardButton(f"← {quiz['name'][:30]}", callback_data=f"pquiz:{quiz_id}")])
+
+    await query.message.reply_text(
+        f"📤 Testni ulashish\n\n"
+        f"📘 {quiz['name']}{part}\n"
+        f"❓ Savollar: {count}\n\n"
+        f"Havola:\n{link}\n\n"
+        + ("Faqat bitta bo‘limni yubormoqchi bo‘lsangiz, pastdan bo‘limni tanlang.\n\n" if batches and not first else "")
+        + "Havolani ochgan har bir kishi testning o‘z nusxasini oladi. "
+        "Ularning natijalari sizning testingizga ta’sir qilmaydi.",
+        reply_markup=InlineKeyboardMarkup(rows),
+        disable_web_page_preview=True,
+    )
+
+
+async def private_share_quiz_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    await _share_message(query, context, int(query.data.split(":")[1]))
+
+
+async def private_share_batch_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    _, quiz_id, first, last = query.data.split(":")
+    await _share_message(query, context, int(quiz_id), int(first), int(last))
+
+
+async def show_shared_quiz_card(update: Update, context: ContextTypes.DEFAULT_TYPE, payload: str):
+    message = update.message
+    parsed = _parse_share_payload(payload)
+    if not db.is_enabled():
+        await message.reply_text("⚠️ Hozir testni ochib bo‘lmaydi. Birozdan so‘ng qayta urinib ko‘ring.")
+        return
+    user = update.effective_user
+    share = None
+    if parsed:
+        try:
+            await db.ensure_user(user.id, user.username, user.full_name)
+            share = await db.get_share(parsed[0])
+        except Exception:
+            logging.exception("Could not open shared quiz")
+    if not share:
+        await message.reply_text(
+            "❌ Bu havola eskirgan yoki test muallif tomonidan o‘chirilgan.",
+            reply_markup=home_button(),
+        )
+        return
+
+    code, first, last = parsed
+    total = int(share["question_count"] or 0)
+    if first is not None:
+        last = min(last, total)
+        if first > last:
+            await message.reply_text("❌ Bu bo‘lim testda yo‘q.", reply_markup=home_button())
+            return
+    part = f" ({first}–{last})" if first else ""
+    count = (last - first + 1) if first else total
+    cb = f"pshsave:{code}" + (f":{first}:{last}" if first else "")
+
+    author = share.get("owner_name") or (
+        "@" + share["owner_username"] if share.get("owner_username") else "foydalanuvchi"
+    )
+    own = int(share["owner_id"]) == int(user.id)
+    await message.reply_text(
+        f"📘 {share['name']}{part}\n\n"
+        f"❓ Savollar: {count}\n"
+        f"👤 Muallif: {author}\n\n"
+        + ("Bu sizning testingiz." if own else
+           "Testni olsangiz, u «📚 Testlarim»ga qo‘shiladi. Bu yangi import hisoblanmaydi."),
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("▶️ Testni olish va boshlash", callback_data=cb)],
+            [InlineKeyboardButton("🏠 Bosh menyu", callback_data="menu_home")],
+        ]),
+    )
+
+
+async def shared_quiz_save_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    parts = query.data.split(":")
+    code = parts[1]
+    first, last = (int(parts[2]), int(parts[3])) if len(parts) == 4 else (None, None)
+    user = update.effective_user
+    try:
+        await db.ensure_user(user.id, user.username, user.full_name)
+        if first is not None:
+            share = await db.get_share(code)
+            if share:
+                last = min(last, int(share["question_count"] or 0))
+        result = await db.save_shared_quiz(user.id, code, first, last)
+    except Exception:
+        logging.exception("Could not save shared quiz")
+        result = None
+    if not result:
+        await query.message.reply_text("❌ Testni olib bo‘lmadi. Havola eskirgan bo‘lishi mumkin.")
+        return
+    note = "📚 Bu test allaqachon Testlarimda bor." if result["already"] else "✅ Test Testlarimga qo‘shildi."
+    await query.message.reply_text(
+        f"{note}\n\n📘 {result['name']}\n❓ Savollar: {result['count']}",
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("▶️ Boshlash", callback_data=f"pload:{result['quiz_id']}")],
+            [InlineKeyboardButton("📚 Testlarim", callback_data="menu_quizzes")],
+        ]),
+    )
 
 
 async def home_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -911,7 +1095,10 @@ async def private_quiz_detail_callback(update: Update, context: ContextTypes.DEF
         return
 
     pro = await user_has_pro(update.effective_user.id)
-    rows = [[InlineKeyboardButton("▶️ Boshlash", callback_data=f"pload:{quiz_id}")]]
+    rows = [
+        [InlineKeyboardButton("▶️ Boshlash", callback_data=f"pload:{quiz_id}")],
+        [InlineKeyboardButton("📤 Ulashish", callback_data=f"pshare:{quiz_id}")],
+    ]
     if pro:
         rows += [
             [InlineKeyboardButton("🧠 Zaif savollar", callback_data=f"pweak:{quiz_id}"),
@@ -4915,6 +5102,9 @@ def build_telegram_application() -> Application:
     app.add_handler(CallbackQueryHandler(private_quiz_detail_callback, pattern=r"^pquiz:\d+$"))
     app.add_handler(CallbackQueryHandler(private_load_saved_callback, pattern=r"^pload:\d+$"))
     app.add_handler(CallbackQueryHandler(private_duplicate_quiz_callback, pattern=r"^pduplicate:\d+$"))
+    app.add_handler(CallbackQueryHandler(private_share_quiz_callback, pattern=r"^pshare:\d+$"))
+    app.add_handler(CallbackQueryHandler(private_share_batch_callback, pattern=r"^pshareb:\d+:\d+:\d+$"))
+    app.add_handler(CallbackQueryHandler(shared_quiz_save_callback, pattern=r"^pshsave:[A-Za-z0-9]{6,20}(?::\d+:\d+)?$"))
     app.add_handler(CallbackQueryHandler(private_reset_stats_callback, pattern=r"^presetstats:\d+$"))
     app.add_handler(CallbackQueryHandler(private_reset_stats_yes_callback, pattern=r"^presetstatsyes:\d+$"))
     app.add_handler(CallbackQueryHandler(private_rename_quiz_callback, pattern=r"^prename:\d+$"))
