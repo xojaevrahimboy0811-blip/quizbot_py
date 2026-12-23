@@ -1392,24 +1392,28 @@ def share_code_from_filename(source_filename: str) -> Optional[Tuple[str, Option
     return m.group(1), part
 
 
-async def get_share_report(owner_id: int, quiz_id: int) -> Optional[Dict[str, Any]]:
+async def get_share_report(owner_id: Optional[int], quiz_id: int) -> Optional[Dict[str, Any]]:
     """
-    Everything the owner may see about a shared quiz: who opened it, who took
-    a copy, every finished attempt, and the questions people miss most.
+    Who opened a shared quiz, who took a copy, every finished attempt, and
+    the questions people miss most. owner_id=None: any author (bot admin).
+    The author's own attempts are always left out.
     """
     if not _POOL:
         return None
     async with _POOL.acquire() as conn:
         share = await conn.fetchrow(
             """
-            SELECT s.code, s.opens, s.saves, s.created_at, q.name, q.question_count
+            SELECT s.code, s.opens, s.saves, s.created_at, s.owner_id, q.name, q.question_count,
+                   u.full_name AS author_name, u.username AS author_username
             FROM quiz_shares s JOIN quizzes q ON q.id = s.quiz_id
-            WHERE s.quiz_id=$1 AND s.owner_id=$2
+            LEFT JOIN users u ON u.telegram_id = s.owner_id
+            WHERE s.quiz_id=$1 AND ($2::bigint IS NULL OR s.owner_id=$2)
             """,
             quiz_id, owner_id,
         )
         if not share:
             return None
+        owner_id = int(share["owner_id"])
         code = share["code"]
         pattern = f"shared\\_{code}%"
 
@@ -1515,6 +1519,9 @@ async def get_share_report(owner_id: int, quiz_id: int) -> Optional[Dict[str, An
     return {
         "code": code,
         "name": share["name"],
+        "author_id": owner_id,
+        "author_name": share["author_name"],
+        "author_username": share["author_username"],
         "question_count": int(share["question_count"] or 0),
         "opens": int(share["opens"] or 0),
         "saves": int(share["saves"] or 0),
@@ -1530,28 +1537,67 @@ async def get_share_brief(code: str) -> Optional[Dict[str, Any]]:
         return None
     async with _POOL.acquire() as conn:
         row = await conn.fetchrow(
-            "SELECT code, quiz_id, owner_id, notify FROM quiz_shares WHERE code=$1", code
+            """
+            SELECT s.code, s.quiz_id, s.owner_id, s.notify, q.name,
+                   u.full_name AS author_name, u.username AS author_username
+            FROM quiz_shares s JOIN quizzes q ON q.id = s.quiz_id
+            LEFT JOIN users u ON u.telegram_id = s.owner_id
+            WHERE s.code=$1
+            """,
+            code,
         )
     return dict(row) if row else None
 
 
-async def get_share_for_quiz(owner_id: int, quiz_id: int) -> Optional[Dict[str, Any]]:
+async def get_share_for_quiz(owner_id: Optional[int], quiz_id: int) -> Optional[Dict[str, Any]]:
+    """owner_id=None: any author (bot admin)."""
     if not _POOL:
         return None
     async with _POOL.acquire() as conn:
         row = await conn.fetchrow(
-            "SELECT code, opens, saves, notify FROM quiz_shares WHERE quiz_id=$1 AND owner_id=$2",
+            "SELECT code, opens, saves, notify FROM quiz_shares "
+            "WHERE quiz_id=$1 AND ($2::bigint IS NULL OR owner_id=$2)",
             quiz_id, owner_id,
         )
     return dict(row) if row else None
 
 
-async def set_share_notify(owner_id: int, quiz_id: int, notify: bool) -> bool:
+async def set_share_notify(owner_id: Optional[int], quiz_id: int, notify: bool) -> bool:
+    """owner_id=None: any author (bot admin)."""
     if not _POOL:
         return False
     async with _POOL.acquire() as conn:
         done = await conn.execute(
-            "UPDATE quiz_shares SET notify=$3 WHERE quiz_id=$1 AND owner_id=$2",
+            "UPDATE quiz_shares SET notify=$3 WHERE quiz_id=$1 AND ($2::bigint IS NULL OR owner_id=$2)",
             quiz_id, owner_id, notify,
         )
     return done.endswith("1")
+
+
+async def list_my_shares(owner_id: Optional[int]) -> List[Dict[str, Any]]:
+    """Shared tests with quick numbers, newest activity first.
+    owner_id=None: every author's shares (bot admin)."""
+    if not _POOL:
+        return []
+    async with _POOL.acquire() as conn:
+        rows = await conn.fetch(
+            r"""
+            SELECT s.quiz_id, q.name, q.question_count, s.opens, s.saves, s.owner_id,
+                   u.full_name AS author_name, u.username AS author_username,
+                   (SELECT COUNT(DISTINCT a.user_id)
+                      FROM quizzes c JOIN attempts a ON a.quiz_id = c.id
+                     WHERE c.source_filename LIKE 'shared\_' || s.code || '%' ESCAPE '\'
+                       AND a.user_id <> s.owner_id) AS finished,
+                   GREATEST(
+                       s.created_at,
+                       COALESCE((SELECT MAX(e.created_at) FROM share_events e WHERE e.code = s.code), s.created_at)
+                   ) AS last_activity
+            FROM quiz_shares s JOIN quizzes q ON q.id = s.quiz_id
+            LEFT JOIN users u ON u.telegram_id = s.owner_id
+            WHERE ($1::bigint IS NULL OR s.owner_id = $1)
+            ORDER BY last_activity DESC
+            LIMIT 30
+            """,
+            owner_id,
+        )
+    return [dict(r) for r in rows]
