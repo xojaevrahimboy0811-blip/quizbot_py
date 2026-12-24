@@ -1601,3 +1601,82 @@ async def list_my_shares(owner_id: Optional[int]) -> List[Dict[str, Any]]:
             owner_id,
         )
     return [dict(r) for r in rows]
+
+
+async def get_share_person(quiz_id: int, user_id: int) -> Optional[Dict[str, Any]]:
+    """
+    Everything one person did with a shared quiz (bot admin view):
+    events, the parts they took, every attempt, and the questions they miss.
+    """
+    if not _POOL:
+        return None
+    async with _POOL.acquire() as conn:
+        share = await conn.fetchrow(
+            "SELECT s.code, s.owner_id, q.name FROM quiz_shares s "
+            "JOIN quizzes q ON q.id = s.quiz_id WHERE s.quiz_id=$1",
+            quiz_id,
+        )
+        if not share:
+            return None
+        code = share["code"]
+        pattern = f"shared\\_{code}%"
+        user = await conn.fetchrow(
+            "SELECT telegram_id AS user_id, full_name, username, created_at FROM users WHERE telegram_id=$1",
+            user_id,
+        )
+        events = await conn.fetch(
+            "SELECT event, part, created_at FROM share_events "
+            "WHERE code=$1 AND user_id=$2 ORDER BY created_at",
+            code, user_id,
+        )
+        copies = await conn.fetch(
+            "SELECT id, name, source_filename, question_count, created_at FROM quizzes "
+            "WHERE owner_id=$1 AND source_filename LIKE $2 ESCAPE '\\' ORDER BY created_at",
+            user_id, pattern,
+        )
+        copy_ids = [int(c["id"]) for c in copies]
+        attempts = await conn.fetch(
+            """
+            SELECT a.quiz_id, c.name AS part_name, a.mode, a.section_index, a.total,
+                   a.correct, a.wrong, a.unanswered, a.percent, a.best_streak, a.created_at
+            FROM attempts a JOIN quizzes c ON c.id = a.quiz_id
+            WHERE a.user_id=$1 AND a.quiz_id = ANY($2::bigint[])
+            ORDER BY a.created_at
+            """,
+            user_id, copy_ids,
+        ) if copy_ids else []
+        missed = await conn.fetch(
+            """
+            SELECT qs.source_number, LEFT(qs.question, 160) AS question,
+                   p.attempts, p.correct, p.wrong, p.unanswered, p.last_result
+            FROM question_performance p
+            JOIN questions qs ON qs.quiz_id = p.quiz_id AND qs.position = p.question_position
+            WHERE p.user_id=$1 AND p.quiz_id = ANY($2::bigint[]) AND (p.wrong + p.unanswered) > 0
+            ORDER BY (p.wrong + p.unanswered) DESC, p.attempts DESC, qs.source_number
+            LIMIT 30
+            """,
+            user_id, copy_ids,
+        ) if copy_ids else []
+        answered = await conn.fetchval(
+            "SELECT COUNT(*) FROM question_performance WHERE user_id=$1 AND quiz_id = ANY($2::bigint[])",
+            user_id, copy_ids,
+        ) if copy_ids else 0
+
+    parts = []
+    for c in copies:
+        parsed = share_code_from_filename(c["source_filename"])
+        parts.append({
+            "part": parsed[1] if parsed and parsed[1] else "butun test",
+            "question_count": int(c["question_count"] or 0),
+            "saved_at": c["created_at"],
+        })
+    return {
+        "quiz_name": share["name"],
+        "author_id": int(share["owner_id"]),
+        "user": dict(user) if user else {"user_id": user_id},
+        "events": [dict(e) for e in events],
+        "parts": parts,
+        "attempts": [dict(a) for a in attempts],
+        "missed": [dict(m) for m in missed],
+        "questions_seen": int(answered or 0),
+    }
