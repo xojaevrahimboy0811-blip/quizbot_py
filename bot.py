@@ -1038,7 +1038,21 @@ async def my_shares(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await message.reply_text("\n".join(lines)[:3900], reply_markup=InlineKeyboardMarkup(buttons))
 
 
+PEOPLE_PER_PAGE = 12
+
+
+def _status_icon(p: Dict) -> str:
+    if p.get("attempts"):
+        return "✅"
+    if p.get("starts"):
+        return "▶️"
+    if p.get("saved_at"):
+        return "📥"
+    return "👀"
+
+
 async def share_report_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Admin: summary of a shared test + one button per person."""
     query = update.callback_query
     try:
         await query.answer()
@@ -1047,7 +1061,9 @@ async def share_report_callback(update: Update, context: ContextTypes.DEFAULT_TY
     if not is_owner(update.effective_user.id):
         await query.message.reply_text(ADMIN_ONLY)
         return
-    quiz_id = int(query.data.split(":")[1])
+    parts = query.data.split(":")
+    quiz_id = int(parts[1])
+    page = int(parts[2]) if len(parts) > 2 else 0
     try:
         report = await db.get_share_report(None, quiz_id)
         info = await db.get_share_for_quiz(None, quiz_id)
@@ -1055,12 +1071,7 @@ async def share_report_callback(update: Update, context: ContextTypes.DEFAULT_TY
         logging.exception("Share report failed")
         report, info = None, None
     if not report:
-        await query.message.reply_text(
-            "📊 Bu test hali ulashilmagan. Avval «📤 Ulashish» orqali havola yarating.",
-            reply_markup=InlineKeyboardMarkup(
-                [[InlineKeyboardButton("📤 Ulashish", callback_data=f"pshare:{quiz_id}")]]
-            ),
-        )
+        await query.message.reply_text("📊 Bu test hali ulashilmagan.")
         return
 
     people = report["people"]
@@ -1069,57 +1080,147 @@ async def share_report_callback(update: Update, context: ContextTypes.DEFAULT_TY
     saved_only = [p for p in people if p.get("saved_at") and not p.get("starts") and not p.get("attempts")]
     opened_only = [p for p in people if not p.get("saved_at") and not p.get("starts") and not p.get("attempts")]
     avg = round(sum(p.get("last_percent") or 0 for p in finished) / len(finished)) if finished else 0
-
     author = _person_name({"full_name": report.get("author_name"),
                            "username": report.get("author_username"), "user_id": report.get("author_id")})
+
     lines = [
         f"📊 Ulashish hisoboti — {report['name']}",
         f"👤 Ulashgan: {author}",
         "",
         f"🔗 Havola ochildi: {report['opens']} marta",
         f"👥 Qatnashchilar: {len(people)}",
-        f"✅ Ishlaganlar: {len(finished)}   ▶️ Tugatmagan: {len(started)}",
+        f"✅ Ishlagan: {len(finished)}   ▶️ Tugatmagan: {len(started)}",
         f"📥 Olib, boshlamagan: {len(saved_only)}   👀 Faqat ochgan: {len(opened_only)}",
     ]
     if finished:
         lines.append(f"🎯 O‘rtacha natija (oxirgi urinish): {avg}%")
-    if people:
-        lines += ["", "👤 Qatnashchilar (oxirgi faollik bo‘yicha):"]
-        for i, p in enumerate(people[:25], 1):
-            parts = ", ".join(p.get("parts") or []) or "—"
-            if p.get("attempts"):
-                res = (f"{p.get('last_correct') or 0}/{p.get('last_total') or 0} ({p.get('last_percent') or 0}%), "
-                       f"eng yaxshi {p.get('best_percent') or 0}%, urinish: {p['attempts']}")
-                when = _fmt_dt(p.get("last_at"))
-            else:
-                res = _person_status(p)
-                when = _fmt_dt(p.get("started_at") or p.get("saved_at") or p.get("opened_at"))
-            lines.append(f"{i}. {_person_name(p)} — {res} · {parts} · {when}")
-        if len(people) > 25:
-            lines.append(f"… yana {len(people) - 25} kishi (to‘liq ro‘yxat Excel faylda)")
     if report["hardest"]:
-        lines += ["", "❗ Eng ko‘p xato qilingan savollar:"]
-        for h in report["hardest"][:5]:
+        lines += ["", "❗ Hamma eng ko‘p xato qilgan savollar:"]
+        for h in report["hardest"][:3]:
             rate = round(100 * int(h["missed"]) / max(1, int(h["answers"])))
             num = f"№{h['source_number']}" if h.get("source_number") else "Savol"
-            lines.append(f"• {num}: {rate}% xato ({h['people']} kishi) — {h['question'][:70]}")
-    if not people:
+            lines.append(f"• {num}: {rate}% xato — {h['question'][:60]}")
+    if people:
+        lines += ["", "👇 Kim nima qilganini ko‘rish uchun odamni tanlang:"]
+    else:
         lines += ["", "Hali hech kim havolani ochmagan."]
 
-    text = "\n".join(lines)
-    if len(text) > 3900:
-        text = text[:3900] + "\n…"
+    pages = max(1, -(-len(people) // PEOPLE_PER_PAGE))
+    page = max(0, min(page, pages - 1))
+    chunk = people[page * PEOPLE_PER_PAGE:(page + 1) * PEOPLE_PER_PAGE]
+    rows = []
+    for p in chunk:
+        label = _person_name(p)[:28]
+        if p.get("attempts"):
+            label += f" — {p.get('last_percent') or 0}%"
+        rows.append([InlineKeyboardButton(
+            f"{_status_icon(p)} {label}", callback_data=f"pshp:{quiz_id}:{p['user_id']}"
+        )])
+    if pages > 1:
+        nav = []
+        if page > 0:
+            nav.append(InlineKeyboardButton("⬅️", callback_data=f"pshrep:{quiz_id}:{page - 1}"))
+        nav.append(InlineKeyboardButton(f"{page + 1}/{pages}", callback_data=f"pshrep:{quiz_id}:{page}"))
+        if page < pages - 1:
+            nav.append(InlineKeyboardButton("➡️", callback_data=f"pshrep:{quiz_id}:{page + 1}"))
+        rows.append(nav)
     notify_on = bool(info and info.get("notify"))
+    rows += [
+        [InlineKeyboardButton("📥 Excel hisobot", callback_data=f"pshxls:{quiz_id}"),
+         InlineKeyboardButton("🔄 Yangilash", callback_data=f"pshrep:{quiz_id}:{page}")],
+        [InlineKeyboardButton(
+            "🔕 Natija xabarlarini o‘chirish" if notify_on else "🔔 Natija xabarlarini yoqish",
+            callback_data=f"pshnot:{quiz_id}:{0 if notify_on else 1}",
+        )],
+        [InlineKeyboardButton("📤 Ulashganlarim", callback_data="menu_shared")],
+    ]
+    await query.message.reply_text("\n".join(lines)[:3900], reply_markup=InlineKeyboardMarkup(rows))
+
+
+_EVENT_LABELS = {
+    "opened": "👀 Havolani ochdi",
+    "saved": "📥 Testni oldi",
+    "started": "▶️ Testni boshladi",
+}
+
+
+async def share_person_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Admin: one person's full activity on a shared test."""
+    query = update.callback_query
+    try:
+        await query.answer()
+    except Exception:
+        pass
+    if not is_owner(update.effective_user.id):
+        await query.message.reply_text(ADMIN_ONLY)
+        return
+    _, quiz_id, user_id = query.data.split(":")
+    quiz_id, user_id = int(quiz_id), int(user_id)
+    try:
+        d = await db.get_share_person(quiz_id, user_id)
+    except Exception:
+        logging.exception("Share person report failed")
+        d = None
+    if not d:
+        await query.message.reply_text("❌ Ma’lumot topilmadi.")
+        return
+
+    u = d["user"]
+    lines = [f"👤 {_person_name(u)}", f"📘 {d['quiz_name']}", f"🆔 {u.get('user_id')}", ""]
+
+    if d["parts"]:
+        lines.append("📦 Olgan qismlari:")
+        for p in d["parts"]:
+            lines.append(f"• {p['part']} — {p['question_count']} ta savol · {_fmt_dt(p['saved_at'])}")
+        lines.append("")
+
+    atts = d["attempts"]
+    if atts:
+        best = max(a["percent"] for a in atts)
+        avg = round(sum(a["percent"] for a in atts) / len(atts))
+        total_q = sum(a["total"] for a in atts)
+        lines += [
+            f"📝 Urinishlar: {len(atts)}   🎯 O‘rtacha: {avg}%   🏆 Eng yaxshi: {best}%",
+            f"❓ Jami javob bergan savollari: {total_q}",
+            "",
+            "🗓 Har bir urinish:",
+        ]
+        for i, a in enumerate(atts[-15:], max(1, len(atts) - 14)):
+            mode = "Imtihon" if (a.get("mode") or "").lower().startswith(("exam", "imt")) else "Mashq"
+            sec = f"{a['section_index'] + 1}-bo‘lim" if a.get("section_index") is not None else ""
+            lines.append(
+                f"{i}. {_fmt_dt(a['created_at'])} · {sec} · ✅ {a['correct']} ❌ {a['wrong']} "
+                f"⏱ {a['unanswered']} → {a['percent']}%"
+            )
+        if len(atts) > 15:
+            lines.append(f"… avvalgi {len(atts) - 15} ta urinish Excel faylda")
+        lines.append("")
+    else:
+        lines += ["📝 Hali birorta ham bo‘limni tugatmagan.", ""]
+
+    if d["missed"]:
+        lines.append("❗ Xato qilgan savollari:")
+        for m in d["missed"][:10]:
+            num = f"№{m['source_number']}" if m.get("source_number") else "Savol"
+            miss = int(m["wrong"]) + int(m["unanswered"])
+            lines.append(f"• {num} — {miss}/{m['attempts']} marta xato · {m['question'][:70]}")
+        if len(d["missed"]) > 10:
+            lines.append(f"… yana {len(d['missed']) - 10} ta savol")
+        lines.append("")
+
+    if d["events"]:
+        lines.append("🕓 Harakatlar tarixi:")
+        timeline = [(e["created_at"], _EVENT_LABELS.get(e["event"], e["event"]) +
+                     (f" ({e['part']})" if e.get("part") else "")) for e in d["events"]]
+        timeline += [(a["created_at"], f"🏁 Bo‘limni tugatdi — {a['percent']}%") for a in atts]
+        timeline.sort(key=lambda x: x[0])
+        for when, what in timeline[-12:]:
+            lines.append(f"{_fmt_dt(when)} — {what}")
+
     await query.message.reply_text(
-        text,
+        "\n".join(lines)[:3900],
         reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton("📥 Excel hisobot", callback_data=f"pshxls:{quiz_id}"),
-             InlineKeyboardButton("🔄 Yangilash", callback_data=f"pshrep:{quiz_id}")],
-            [InlineKeyboardButton(
-                "🔕 Natija xabarlarini o‘chirish" if notify_on else "🔔 Natija xabarlarini yoqish",
-                callback_data=f"pshnot:{quiz_id}:{0 if notify_on else 1}",
-            )],
-            [InlineKeyboardButton(f"← {report['name'][:30]}", callback_data=f"pquiz:{quiz_id}")],
+            [InlineKeyboardButton("⬅️ Odamlar ro‘yxati", callback_data=f"pshrep:{quiz_id}")],
         ]),
     )
 
@@ -5428,7 +5529,8 @@ def build_telegram_application() -> Application:
     app.add_handler(CallbackQueryHandler(private_duplicate_quiz_callback, pattern=r"^pduplicate:\d+$"))
     app.add_handler(CallbackQueryHandler(private_share_quiz_callback, pattern=r"^pshare:\d+$"))
     app.add_handler(CallbackQueryHandler(private_share_batch_callback, pattern=r"^pshareb:\d+:\d+:\d+$"))
-    app.add_handler(CallbackQueryHandler(share_report_callback, pattern=r"^pshrep:\d+$"))
+    app.add_handler(CallbackQueryHandler(share_report_callback, pattern=r"^pshrep:\d+(?::\d+)?$"))
+    app.add_handler(CallbackQueryHandler(share_person_callback, pattern=r"^pshp:\d+:\d+$"))
     app.add_handler(CallbackQueryHandler(my_shares, pattern=r"^menu_shared$"))
     app.add_handler(CommandHandler("shared", my_shares))
     app.add_handler(CallbackQueryHandler(share_report_excel_callback, pattern=r"^pshxls:\d+$"))
