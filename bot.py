@@ -6,7 +6,7 @@ import random
 import time
 from io import BytesIO
 from math import ceil
-from typing import List, Dict, Optional, Tuple
+from typing import List, Dict, Optional, Tuple, Any
 from contextlib import asynccontextmanager
 import hashlib
 
@@ -32,13 +32,16 @@ from telegram import (
     InputFile,
     ReplyKeyboardMarkup,
     KeyboardButton,
+    LabeledPrice,
 )
+from telegram.error import Forbidden, RetryAfter
 from telegram.ext import (
     Application,
     CommandHandler,
     MessageHandler,
     CallbackQueryHandler,
     PollAnswerHandler,
+    PreCheckoutQueryHandler,
     ContextTypes,
     TypeHandler,
     ApplicationHandlerStop,
@@ -107,7 +110,9 @@ PRIVATE_COMMAND_MENU = [
     BotCommand("quizzes", "Testlarim"),
     BotCommand("continue", "Davom ettirish"),
     BotCommand("stop", "Testni to‘xtatish"),
+    BotCommand("plan", "Pro olish / tarif"),
     BotCommand("help", "Yordam"),
+    BotCommand("paysupport", "To‘lov bo‘yicha yordam"),
 ]
 
 # Only the bot admin sees these after '/'.
@@ -116,6 +121,7 @@ OWNER_COMMAND_MENU = PRIVATE_COMMAND_MENU + [
     BotCommand("shared", "Ulashilgan testlar hisoboti"),
     BotCommand("grantpro", "Pro berish: /grantpro ID kun"),
     BotCommand("revokepro", "Pro’ni olish: /revokepro ID"),
+    BotCommand("refund", "To‘lovni qaytarish: /refund ID"),
     BotCommand("dbstatus", "Baza holati"),
     BotCommand("myid", "Telegram ID"),
 ]
@@ -2702,6 +2708,8 @@ async def plan_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             + "📊 Kengaytirilgan statistika: ochiq\n"
             + "⚙️ Standart bo‘lim/taymer: ochiq\n\n"
             + "🖼 Skaner/rasm PDF: PRO AI orqali qo‘llab-quvvatlanadi (sahifa limiti mavjud)."
+            + ("" if is_owner(user.id) else "\n\n🔁 Muddatni uzaytirish:"),
+            reply_markup=None if is_owner(user.id) else pro_buy_keyboard(),
         )
         return
 
@@ -2725,7 +2733,8 @@ async def plan_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "✅ Mashq/Imtihon, taymer, aralashtirish va guruh testlari ishlaydi.\n\n"
         "👑 PRO: cheksiz normal import, matnli va skan PDF uchun AI yordam, maxsus oraliq, "
         "tasodifiy N ta savol, bookmark, zaif savollar mashqi va kengaytirilgan statistika.\n\n"
-        "💳 To‘lovlar hali yoqilmagan."
+        "👇 Pro’ni tanlang:" + PRO_BUY_TEXT,
+        reply_markup=pro_buy_keyboard(),
     )
 
 
@@ -5422,8 +5431,17 @@ async def app_post_init(application: Application):
     except Exception:
         logging.exception("Database initialization failed")
 
+    try:
+        await start_owner_alerts(application)
+    except Exception:
+        logging.exception("Could not start owner alerts")
+
 
 async def app_post_shutdown(application: Application):
+    try:
+        await stop_owner_alerts(application)
+    except Exception:
+        pass
     try:
         await db.close_pool()
     except Exception:
@@ -5630,11 +5648,16 @@ async def send_admin_home(message):
         f"• Ulashish orqali olingan nusxalar: {o.get('shared_copies', 0)}\n\n"
         "📝 Ishlangan bo‘limlar\n"
         f"• Jami: {o.get('attempts_total', 0)}  ·  bugun {o.get('attempts_today', 0)}, 7 kunda {o.get('attempts_week', 0)}\n\n"
-        f"🤖 AI bilan yuklashlar (shu oy): {o.get('ai_imports_month', 0)}"
+        f"🤖 AI bilan yuklashlar (shu oy): {o.get('ai_imports_month', 0)}\n\n"
+        f"💰 To‘lovlar shu oy: {o.get('payments_month', 0)} ta, {o.get('stars_month', 0)} ⭐"
+        f"  ·  jami {o.get('stars_total', 0)} ⭐\n"
+        f"🚫 Botni bloklaganlar: {o.get('blocked_users', 0)}"
     )
     kb = InlineKeyboardMarkup([
         [InlineKeyboardButton("👥 Foydalanuvchilar", callback_data="adm:users:0")],
         [InlineKeyboardButton("🆕 Oxirgi yaratilgan testlar", callback_data="adm:recent")],
+        [InlineKeyboardButton("📢 Hammaga xabar yuborish", callback_data="adm:bcast"),
+         InlineKeyboardButton("💰 To‘lovlar", callback_data="adm:pay")],
         [InlineKeyboardButton("📤 Ulashilgan testlar hisoboti", callback_data="menu_shared")],
         [InlineKeyboardButton("🔄 Yangilash", callback_data="adm:home")],
     ])
@@ -5668,6 +5691,10 @@ async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await _admin_user_page(query.message, int(parts[2]))
         elif action == "recent":
             await _admin_recent(query.message)
+        elif action == "pay":
+            await _admin_payments(query.message)
+        elif action == "bcast":
+            await _admin_broadcast_start(query.message)
     except Exception:
         logging.exception("Admin panel failed")
         await query.message.reply_text("❌ Hisobotni olishda xato bo‘ldi.")
@@ -5771,6 +5798,409 @@ async def _admin_recent(message):
 
 
 
+# ---------------------------------------------------------------------------
+# 1) Pro via Telegram Stars
+# ---------------------------------------------------------------------------
+# Plans are "days:stars" pairs, e.g. PRO_PLANS="30:50,90:130".
+def _parse_pro_plans(raw: str) -> List[Tuple[int, int]]:
+    plans = []
+    for part in (raw or "").split(","):
+        try:
+            d, st = part.strip().split(":")
+            d, st = int(d), int(st)
+            if 1 <= d <= 3650 and 1 <= st <= 100000:
+                plans.append((d, st))
+        except Exception:
+            continue
+    return plans or [(30, 50), (90, 130)]
+
+
+PRO_PLANS = _parse_pro_plans(os.environ.get("PRO_PLANS", "30:50,90:130"))
+
+
+def _plan_title(days: int) -> str:
+    if days % 30 == 0:
+        return f"{days // 30} oy"
+    return f"{days} kun"
+
+
+def pro_buy_keyboard() -> InlineKeyboardMarkup:
+    rows = [[InlineKeyboardButton(f"⭐ Pro — {_plan_title(d)}: {st} Stars", callback_data=f"buy:{d}")]
+            for d, st in PRO_PLANS]
+    return InlineKeyboardMarkup(rows)
+
+
+PRO_BUY_TEXT = (
+    "\n\n💳 Pro’ni Telegram Stars bilan shu yerning o‘zida olasiz — "
+    "to‘lovdan keyin darhol yoqiladi."
+)
+
+
+async def buy_pro_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    try:
+        await query.answer()
+    except Exception:
+        pass
+    try:
+        days = int(query.data.split(":")[1])
+    except Exception:
+        return
+    plan = next(((d, st) for d, st in PRO_PLANS if d == days), None)
+    if not plan:
+        await query.message.reply_text("❌ Bu tarif endi mavjud emas. /plan ni qayta oching.")
+        return
+    d, stars = plan
+    uid = update.effective_user.id
+    await context.bot.send_invoice(
+        chat_id=update.effective_chat.id,
+        title=f"Testchi Pro — {_plan_title(d)}",
+        description=(
+            "Cheksiz import, AI yordamida tahlil, maxsus oraliq, tasodifiy savollar, "
+            "zaif savollar mashqi va kengaytirilgan statistika."
+        ),
+        payload=f"pro:{d}:{stars}:{uid}",
+        provider_token="",          # empty for Telegram Stars
+        currency="XTR",
+        prices=[LabeledPrice(f"Pro {_plan_title(d)}", stars)],
+    )
+
+
+async def precheckout_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.pre_checkout_query
+    ok, reason = False, "Tarif topilmadi. /plan ni qayta oching."
+    try:
+        kind, d, stars, uid = q.invoice_payload.split(":")
+        d, stars, uid = int(d), int(stars), int(uid)
+        if (kind == "pro" and uid == q.from_user.id and q.currency == "XTR"
+                and (d, stars) in PRO_PLANS and q.total_amount == stars):
+            ok = db.is_enabled()
+            reason = None if ok else "Hozir to‘lovni qabul qila olmaymiz, birozdan keyin urinib ko‘ring."
+    except Exception:
+        logging.exception("Bad pre-checkout payload")
+    await q.answer(ok=ok, error_message=None if ok else reason)
+
+
+async def successful_payment_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    sp = update.message.successful_payment
+    user = update.effective_user
+    try:
+        _, d, stars, _uid = sp.invoice_payload.split(":")
+        d, stars = int(d), int(stars)
+    except Exception:
+        logging.error("Payment with unknown payload: %s", sp.invoice_payload)
+        await update.message.reply_text("⚠️ To‘lov qabul qilindi, lekin tarifni aniqlab bo‘lmadi. Ma’muriyat tekshiradi.")
+        return
+    try:
+        new = await db.record_payment(sp.telegram_payment_charge_id, user.id, sp.total_amount, d,
+                                      user.username, user.full_name)
+    except Exception:
+        logging.exception("Could not record payment %s", sp.telegram_payment_charge_id)
+        await update.message.reply_text(
+            "⚠️ To‘lov qabul qilindi, lekin Pro’ni yoqishda xato bo‘ldi. Ma’muriyat tez orada qo‘lda yoqadi. /paysupport"
+        )
+        return
+    if not new:
+        return  # duplicate delivery
+    status = {}
+    try:
+        status = await db.get_plan_status(user.id, free_limit=FREE_IMPORT_LIMIT)
+    except Exception:
+        pass
+    until = _fmt_dt(status.get("pro_expires_at")) if status.get("pro_expires_at") else ""
+    await update.message.reply_text(
+        f"🎉 Rahmat! Pro {_plan_title(d)}ga yoqildi."
+        + (f"\n📅 Amal qiladi: {until} gacha" if until else "")
+        + "\n\nBarcha Pro imkoniyatlari ochildi. /plan",
+        reply_markup=reply_menu(user.id),
+    )
+    if OWNER_TELEGRAM_ID and user.id != OWNER_TELEGRAM_ID:
+        try:
+            await context.bot.send_message(
+                OWNER_TELEGRAM_ID,
+                f"💰 Yangi to‘lov: {sp.total_amount} ⭐ — Pro {_plan_title(d)}\n"
+                f"👤 {_person_name({'full_name': user.full_name, 'username': user.username, 'user_id': user.id})}\n"
+                f"🧾 {sp.telegram_payment_charge_id}",
+            )
+        except Exception:
+            logging.exception("Could not notify owner about payment")
+
+
+async def paysupport_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "💳 To‘lov bo‘yicha yordam\n\n"
+        "Pro Telegram Stars orqali sotiladi va to‘lovdan keyin darhol yoqiladi.\n"
+        "Muammo bo‘lsa (Pro yoqilmadi, ikki marta to‘landi va h.k.), shu yerga yozing: "
+        "muammoni va to‘lov vaqtini qisqacha tushuntiring — ma’muriyat ko‘rib chiqadi.\n\n"
+        "Qaytarish: to‘lovdan keyin 7 kun ichida, Pro imkoniyatlaridan deyarli foydalanilmagan bo‘lsa."
+    )
+    if OWNER_TELEGRAM_ID and update.effective_user.id != OWNER_TELEGRAM_ID:
+        u = update.effective_user
+        try:
+            await context.bot.send_message(
+                OWNER_TELEGRAM_ID,
+                f"🆘 /paysupport bosdi: {_person_name({'full_name': u.full_name, 'username': u.username, 'user_id': u.id})} (ID {u.id})",
+            )
+        except Exception:
+            pass
+
+
+async def refund_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/refund CHARGE_ID — owner only."""
+    if not is_owner(update.effective_user.id):
+        await update.message.reply_text(ADMIN_ONLY)
+        return
+    if not context.args:
+        await update.message.reply_text("Foydalanish: /refund TO‘LOV_ID\nID’ni Ma’muriyat → 💰 To‘lovlar bo‘limidan oling.")
+        return
+    charge_id = context.args[0].strip()
+    pay = await db.get_payment(charge_id)
+    if not pay:
+        await update.message.reply_text("❌ Bunday to‘lov topilmadi.")
+        return
+    if pay.get("refunded_at"):
+        await update.message.reply_text("ℹ️ Bu to‘lov allaqachon qaytarilgan.")
+        return
+    try:
+        await context.bot.refund_star_payment(user_id=pay["user_id"], telegram_payment_charge_id=charge_id)
+    except Exception as e:
+        logging.exception("Refund failed")
+        await update.message.reply_text(f"❌ Telegram qaytarishni rad etdi: {e}")
+        return
+    await db.mark_payment_refunded(charge_id)
+    await update.message.reply_text(f"✅ {pay['stars']} ⭐ qaytarildi, Pro {pay['days']} kunga qisqartirildi.")
+    try:
+        await context.bot.send_message(pay["user_id"], f"↩️ {pay['stars']} ⭐ to‘lovingiz qaytarildi.")
+    except Exception:
+        pass
+
+
+async def _admin_payments(message):
+    items = await db.recent_payments(15)
+    lines = ["💰 Oxirgi to‘lovlar", ""]
+    if not items:
+        lines.append("Hali to‘lov yo‘q.")
+    for i, p in enumerate(items, 1):
+        state = " · ↩️ qaytarilgan" if p.get("refunded_at") else ""
+        lines.append(
+            f"{i}. {p['stars']} ⭐ · Pro {_plan_title(p['days'])} · {_fmt_dt(p['created_at'])}{state}\n"
+            f"   👤 {_person_name(p)}\n"
+            f"   🧾 {p['charge_id']}"
+        )
+    lines.append("\nQaytarish uchun: /refund TO‘LOV_ID")
+    await message.reply_text(
+        "\n".join(lines)[:3900],
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🛠 Ma’muriyat", callback_data="adm:home")]]),
+    )
+
+
+# ---------------------------------------------------------------------------
+# 2) Broadcast to every user (owner only)
+# ---------------------------------------------------------------------------
+BROADCAST: Dict[str, Any] = {"waiting": False, "draft": None, "running": False}
+
+
+async def _admin_broadcast_start(message):
+    if BROADCAST["running"]:
+        await message.reply_text("⏳ Oldingi xabar hali yuborilyapti. Tugagach hisobot keladi.")
+        return
+    BROADCAST.update(waiting=True, draft=None)
+    await message.reply_text(
+        "📢 Hammaga yuboriladigan xabarni shu yerga yuboring.\n"
+        "Matn, rasm, video yoki fayl bo‘lishi mumkin — u aynan shunday ko‘rinishda boradi.\n\n"
+        "Bekor qilish: /cancel",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ Bekor qilish", callback_data="bc:cancel")]]),
+    )
+
+
+async def broadcast_capture(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Catches the owner's next message while a broadcast is being prepared."""
+    if not BROADCAST["waiting"] or not update.message:
+        return
+    if update.message.text and update.message.text.strip() in MENU_BUTTONS:
+        return
+    if update.message.text and update.message.text.startswith("/"):
+        if update.message.text.split()[0].lower().startswith("/cancel"):
+            BROADCAST.update(waiting=False, draft=None)
+            await update.message.reply_text("❌ Xabar yuborish bekor qilindi.")
+            raise ApplicationHandlerStop
+        return
+    BROADCAST.update(waiting=False, draft=(update.message.chat_id, update.message.message_id))
+    try:
+        targets = await db.broadcast_targets()
+    except Exception:
+        logging.exception("Broadcast targets failed")
+        targets = []
+    await update.message.reply_text(
+        f"👆 Shu xabar {len(targets)} ta foydalanuvchiga yuboriladi.\n"
+        "Botni bloklaganlar avtomatik o‘tkazib yuboriladi. Yuboraymi?",
+        reply_markup=InlineKeyboardMarkup([[
+            InlineKeyboardButton(f"✅ Yuborish ({len(targets)})", callback_data="bc:send"),
+            InlineKeyboardButton("❌ Bekor", callback_data="bc:cancel"),
+        ]]),
+    )
+    raise ApplicationHandlerStop
+
+
+async def broadcast_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    try:
+        await query.answer()
+    except Exception:
+        pass
+    if not is_owner(update.effective_user.id):
+        await query.message.reply_text(ADMIN_ONLY)
+        return
+    action = query.data.split(":")[1]
+    if action == "cancel":
+        BROADCAST.update(waiting=False, draft=None)
+        await query.message.reply_text("❌ Xabar yuborish bekor qilindi.")
+        return
+    if action == "send":
+        draft = BROADCAST.get("draft")
+        if not draft or BROADCAST["running"]:
+            await query.message.reply_text("ℹ️ Yuboriladigan xabar yo‘q yoki yuborish allaqachon ketyapti.")
+            return
+        BROADCAST.update(draft=None, running=True)
+        try:
+            await query.edit_message_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+        await query.message.reply_text("🚀 Yuborish boshlandi. Tugagach hisobot keladi.")
+        context.application.create_task(_run_broadcast(context.bot, draft[0], draft[1]))
+
+
+async def _run_broadcast(bot, from_chat_id: int, message_id: int):
+    sent = blocked = failed = 0
+    started = time.time()
+    try:
+        targets = await db.broadcast_targets()
+        for uid in targets:
+            for attempt in range(3):
+                try:
+                    await bot.copy_message(chat_id=uid, from_chat_id=from_chat_id, message_id=message_id)
+                    sent += 1
+                    break
+                except RetryAfter as e:
+                    await asyncio.sleep(float(getattr(e, "retry_after", 5)) + 1)
+                except Forbidden:
+                    blocked += 1
+                    try:
+                        await db.mark_user_blocked(uid)
+                    except Exception:
+                        pass
+                    break
+                except Exception:
+                    if attempt == 2:
+                        failed += 1
+                    else:
+                        await asyncio.sleep(1)
+            await asyncio.sleep(0.05)  # ~20 messages/second, under Telegram's limit
+    finally:
+        BROADCAST["running"] = False
+        mins = max(1, round((time.time() - started) / 60))
+        try:
+            await bot.send_message(
+                from_chat_id,
+                f"📢 Xabar yuborish tugadi (~{mins} daq)\n\n"
+                f"✅ Yetkazildi: {sent}\n🚫 Botni bloklagan: {blocked}\n⚠️ Xato: {failed}",
+            )
+        except Exception:
+            logging.exception("Could not send broadcast report")
+
+
+# ---------------------------------------------------------------------------
+# 3) Error alerts to the owner
+# ---------------------------------------------------------------------------
+class OwnerAlertHandler(logging.Handler):
+    """Collects ERROR logs; a background task sends them to the owner in batches."""
+
+    def __init__(self):
+        super().__init__(level=logging.ERROR)
+        self.pending: Dict[str, Dict[str, Any]] = {}
+        self.last_sent: Dict[str, float] = {}
+
+    def emit(self, record: logging.LogRecord):
+        try:
+            if record.name.startswith(("httpx", "httpcore", "telegram.ext.Updater")):
+                return
+            if getattr(record, "_owner_alert_skip", False):
+                return
+            exc = ""
+            if record.exc_info and record.exc_info[1] is not None:
+                e = record.exc_info[1]
+                exc = f"{type(e).__name__}: {e}"
+            msg = record.getMessage()
+            sig = hashlib.md5(f"{record.pathname}:{record.lineno}:{exc.split(':')[0]}".encode()).hexdigest()
+            item = self.pending.setdefault(sig, {"count": 0, "msg": msg, "exc": exc,
+                                                 "where": f"{os.path.basename(record.pathname)}:{record.lineno}"})
+            item["count"] += 1
+        except Exception:
+            pass
+
+
+ALERTS = OwnerAlertHandler()
+ALERT_COOLDOWN = 15 * 60
+
+
+def _scrub(text: str) -> str:
+    text = text or ""
+    if TELEGRAM_TOKEN:
+        text = text.replace(TELEGRAM_TOKEN, "<TOKEN>")
+    return re.sub(r"postgres(ql)?://\S+", "postgresql://<hidden>", text)
+
+
+async def alert_loop(bot):
+    while True:
+        await asyncio.sleep(20)
+        if not OWNER_TELEGRAM_ID or not ALERTS.pending:
+            continue
+        now = time.time()
+        ready = {k: v for k, v in ALERTS.pending.items() if now - ALERTS.last_sent.get(k, 0) >= ALERT_COOLDOWN}
+        if not ready:
+            continue
+        parts = []
+        for sig, item in list(ready.items())[:5]:
+            ALERTS.pending.pop(sig, None)
+            ALERTS.last_sent[sig] = now
+            times = f" ×{item['count']}" if item["count"] > 1 else ""
+            parts.append(
+                f"• {item['msg'][:200]}{times}\n"
+                + (f"  {item['exc'][:300]}\n" if item["exc"] else "")
+                + f"  📍 {item['where']}"
+            )
+        try:
+            await bot.send_message(OWNER_TELEGRAM_ID, _scrub("🚨 Botda xato\n\n" + "\n\n".join(parts))[:3900])
+        except Exception:
+            # never alert about the alert itself
+            pass
+
+
+async def start_owner_alerts(application: Application):
+    root = logging.getLogger()
+    if ALERTS not in root.handlers:
+        root.addHandler(ALERTS)
+    application.bot_data["alert_task"] = asyncio.create_task(alert_loop(application.bot))
+    if OWNER_TELEGRAM_ID:
+        commit = (os.environ.get("RENDER_GIT_COMMIT") or "")[:7]
+        try:
+            await application.bot.send_message(
+                OWNER_TELEGRAM_ID,
+                "✅ Testchi ishga tushdi" + (f" (versiya {commit})" if commit else "")
+                + ".\nAgar bu xabar kutilmaganda kelsa — server qayta ishga tushgan bo‘ladi.",
+            )
+        except Exception:
+            pass
+
+
+async def stop_owner_alerts(application: Application):
+    task = application.bot_data.pop("alert_task", None)
+    if task:
+        task.cancel()
+    logging.getLogger().removeHandler(ALERTS)
+
+
+
 def build_telegram_application() -> Application:
     """Create the Telegram application without long polling."""
     if not TELEGRAM_TOKEN:
@@ -5788,7 +6218,20 @@ def build_telegram_application() -> Application:
 
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("admin", admin_command))
-    app.add_handler(CallbackQueryHandler(admin_callback, pattern=r"^adm:(home|recent|users:\d+|u:\d+)$"))
+    # Owner's broadcast draft is caught before anything else.
+    if OWNER_TELEGRAM_ID:
+        app.add_handler(
+            MessageHandler(filters.ChatType.PRIVATE & filters.User(OWNER_TELEGRAM_ID) & ~filters.StatusUpdate.ALL,
+                           broadcast_capture),
+            group=-3,
+        )
+    app.add_handler(CallbackQueryHandler(broadcast_callback, pattern=r"^bc:(send|cancel)$"))
+    app.add_handler(CallbackQueryHandler(buy_pro_callback, pattern=r"^buy:\d+$"))
+    app.add_handler(PreCheckoutQueryHandler(precheckout_handler))
+    app.add_handler(MessageHandler(filters.SUCCESSFUL_PAYMENT, successful_payment_handler))
+    app.add_handler(CommandHandler("paysupport", paysupport_command))
+    app.add_handler(CommandHandler("refund", refund_command))
+    app.add_handler(CallbackQueryHandler(admin_callback, pattern=r"^adm:(home|recent|pay|bcast|users:\d+|u:\d+)$"))
     app.add_handler(CommandHandler("new", new_command))
     app.add_handler(CommandHandler("quizzes", quizzes_command))
     app.add_handler(CommandHandler("continue", continue_command))
