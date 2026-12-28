@@ -207,6 +207,19 @@ async def init_pool() -> bool:
             );
             CREATE INDEX IF NOT EXISTS idx_payments_user ON payments(user_id);
 
+            CREATE TABLE IF NOT EXISTS broadcasts (
+                id BIGSERIAL PRIMARY KEY,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                sent INTEGER NOT NULL DEFAULT 0,
+                deleted_at TIMESTAMPTZ
+            );
+            CREATE TABLE IF NOT EXISTS broadcast_messages (
+                broadcast_id BIGINT NOT NULL REFERENCES broadcasts(id) ON DELETE CASCADE,
+                user_id BIGINT NOT NULL,
+                message_id BIGINT NOT NULL,
+                PRIMARY KEY (broadcast_id, user_id)
+            );
+
             CREATE TABLE IF NOT EXISTS support_map (
                 admin_message_id BIGINT PRIMARY KEY,
                 user_id BIGINT NOT NULL,
@@ -2000,3 +2013,63 @@ async def support_user_for(admin_message_id: int) -> Optional[int]:
     async with _POOL.acquire() as conn:
         uid = await conn.fetchval("SELECT user_id FROM support_map WHERE admin_message_id=$1", admin_message_id)
     return int(uid) if uid is not None else None
+
+
+
+async def broadcast_create() -> Optional[int]:
+    if not _POOL:
+        return None
+    async with _POOL.acquire() as conn:
+        return int(await conn.fetchval("INSERT INTO broadcasts DEFAULT VALUES RETURNING id"))
+
+
+async def broadcast_add_message(broadcast_id: int, user_id: int, message_id: int) -> None:
+    if not _POOL:
+        return
+    async with _POOL.acquire() as conn:
+        await conn.execute(
+            "INSERT INTO broadcast_messages (broadcast_id, user_id, message_id) VALUES ($1, $2, $3) "
+            "ON CONFLICT DO NOTHING",
+            broadcast_id, user_id, message_id,
+        )
+        await conn.execute("UPDATE broadcasts SET sent = sent + 1 WHERE id=$1", broadcast_id)
+
+
+async def broadcast_last() -> Optional[Dict[str, Any]]:
+    """Most recent broadcast that has not been deleted yet."""
+    if not _POOL:
+        return None
+    async with _POOL.acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT id, created_at, sent, (NOW() - created_at) < INTERVAL '47 hours' AS deletable "
+            "FROM broadcasts WHERE deleted_at IS NULL AND sent > 0 ORDER BY id DESC LIMIT 1"
+        )
+    return dict(row) if row else None
+
+
+async def broadcast_messages_of(broadcast_id: int) -> List[Dict[str, Any]]:
+    if not _POOL:
+        return []
+    async with _POOL.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT user_id, message_id FROM broadcast_messages WHERE broadcast_id=$1", broadcast_id
+        )
+    return [dict(r) for r in rows]
+
+
+async def broadcast_mark_deleted(broadcast_id: int) -> None:
+    if not _POOL:
+        return
+    async with _POOL.acquire() as conn:
+        await conn.execute("UPDATE broadcasts SET deleted_at=NOW() WHERE id=$1", broadcast_id)
+
+
+async def users_brief(user_ids: List[int]) -> Dict[int, Dict[str, Any]]:
+    if not _POOL or not user_ids:
+        return {}
+    async with _POOL.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT telegram_id AS user_id, username, full_name FROM users WHERE telegram_id = ANY($1::bigint[])",
+            user_ids,
+        )
+    return {int(r["user_id"]): dict(r) for r in rows}
