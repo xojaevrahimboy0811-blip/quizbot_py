@@ -206,6 +206,12 @@ async def init_pool() -> bool:
                 refunded_at TIMESTAMPTZ
             );
             CREATE INDEX IF NOT EXISTS idx_payments_user ON payments(user_id);
+
+            CREATE TABLE IF NOT EXISTS support_map (
+                admin_message_id BIGINT PRIMARY KEY,
+                user_id BIGINT NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            );
             """
         )
     logging.info("Persistent quiz database initialized.")
@@ -1970,3 +1976,27 @@ async def mark_user_blocked(user_id: int) -> None:
         return
     async with _POOL.acquire() as conn:
         await conn.execute("UPDATE users SET blocked_at=NOW() WHERE telegram_id=$1", user_id)
+
+
+
+# ---------------------------------------------------------------------------
+# Two-way support chat: which user a message in the owner's chat belongs to.
+# ---------------------------------------------------------------------------
+
+async def support_link(admin_message_id: int, user_id: int) -> None:
+    if not _POOL:
+        return
+    async with _POOL.acquire() as conn:
+        await conn.execute(
+            "INSERT INTO support_map (admin_message_id, user_id) VALUES ($1, $2) "
+            "ON CONFLICT (admin_message_id) DO UPDATE SET user_id=EXCLUDED.user_id",
+            admin_message_id, user_id,
+        )
+
+
+async def support_user_for(admin_message_id: int) -> Optional[int]:
+    if not _POOL:
+        return None
+    async with _POOL.acquire() as conn:
+        uid = await conn.fetchval("SELECT user_id FROM support_map WHERE admin_message_id=$1", admin_message_id)
+    return int(uid) if uid is not None else None
