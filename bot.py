@@ -136,8 +136,9 @@ BTN_SETTINGS = "⚙️ Sozlamalar"
 BTN_PLAN = "⭐ Pro"
 BTN_HELP = "❓ Yordam"
 BTN_ADMIN = "🛠 Ma’muriyat"
+BTN_CONTACT = "✉️ Ma’muriyatga yozish"
 MENU_BUTTONS = {BTN_NEW, BTN_QUIZZES, BTN_CONTINUE, BTN_RESULTS, BTN_SHARED,
-                BTN_SETTINGS, BTN_PLAN, BTN_HELP, BTN_ADMIN}
+                BTN_SETTINGS, BTN_PLAN, BTN_HELP, BTN_ADMIN, BTN_CONTACT}
 
 
 def reply_menu(user_id: int) -> ReplyKeyboardMarkup:
@@ -147,6 +148,8 @@ def reply_menu(user_id: int) -> ReplyKeyboardMarkup:
         [KeyboardButton(BTN_SHARED), KeyboardButton(BTN_PLAN)],
         [KeyboardButton(BTN_SETTINGS), KeyboardButton(BTN_HELP)],
     ]
+    if not is_owner(user_id):
+        rows.append([KeyboardButton(BTN_CONTACT)])
     if is_owner(user_id):
         rows.append([KeyboardButton(BTN_ADMIN)])
     return ReplyKeyboardMarkup(
@@ -1723,6 +1726,9 @@ async def handle_plain_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     quiz_id = context.user_data.get("rename_quiz_id")
     if not quiz_id:
+        # Not part of any bot flow: it is a message for the administration.
+        if update.effective_chat and update.effective_chat.type == "private":
+            await forward_to_owner(update, context)
         return
     name = (update.message.text or "").strip()
     if not name:
@@ -5577,6 +5583,8 @@ async def menu_button_router(update: Update, context: ContextTypes.DEFAULT_TYPE)
     """Buttons of the persistent keyboard arrive as plain text."""
     text = (update.message.text or "").strip()
     uid = update.effective_user.id
+    if text != BTN_CONTACT:
+        context.user_data.pop("contact_mode", None)
     if text == BTN_NEW:
         await new_command(update, context)
     elif text == BTN_QUIZZES:
@@ -5593,6 +5601,8 @@ async def menu_button_router(update: Update, context: ContextTypes.DEFAULT_TYPE)
         await plan_command(update, context)
     elif text == BTN_HELP:
         await help_command(update, context)
+    elif text == BTN_CONTACT:
+        await start_contact_mode(update, context)
     elif text == BTN_ADMIN:
         if is_owner(uid):
             await send_admin_home(update.message)
@@ -6013,6 +6023,16 @@ async def _admin_broadcast_start(message):
     )
 
 
+async def owner_message_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Owner's private messages: broadcast draft, then replies to users."""
+    if not update.message:
+        return
+    if BROADCAST["waiting"]:
+        await broadcast_capture(update, context)
+        return
+    await owner_reply_capture(update, context)
+
+
 async def broadcast_capture(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Catches the owner's next message while a broadcast is being prepared."""
     if not BROADCAST["waiting"] or not update.message:
@@ -6078,7 +6098,12 @@ async def _run_broadcast(bot, from_chat_id: int, message_id: int):
         for uid in targets:
             for attempt in range(3):
                 try:
-                    await bot.copy_message(chat_id=uid, from_chat_id=from_chat_id, message_id=message_id)
+                    await bot.copy_message(
+                        chat_id=uid, from_chat_id=from_chat_id, message_id=message_id,
+                        reply_markup=None if uid == from_chat_id else InlineKeyboardMarkup(
+                            [[InlineKeyboardButton("✉️ Javob yozish", callback_data="contact")]]
+                        ),
+                    )
                     sent += 1
                     break
                 except RetryAfter as e:
@@ -6201,6 +6226,128 @@ async def stop_owner_alerts(application: Application):
 
 
 
+
+# ---------------------------------------------------------------------------
+# Two-way chat between users and the administration.
+# ---------------------------------------------------------------------------
+_SUPPORT_RATE: Dict[int, List[float]] = {}
+SUPPORT_MAX_PER_10MIN = 10
+
+
+async def start_contact_mode(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data["contact_mode"] = True
+    msg = update.message or update.callback_query.message
+    await msg.reply_text(
+        "✉️ Ma’muriyatga xabaringizni yozing (matn, rasm yoki ovozli xabar).\n"
+        "Javob shu chatga keladi.",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ Bekor qilish", callback_data="contact_cancel")]]),
+    )
+
+
+async def contact_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    try:
+        await query.answer()
+    except Exception:
+        pass
+    if query.data == "contact_cancel":
+        context.user_data.pop("contact_mode", None)
+        await query.message.reply_text("❌ Bekor qilindi.")
+        return
+    await start_contact_mode(update, context)
+
+
+async def forward_to_owner(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    """Send a user's message to the owner; remember which user it came from."""
+    user = update.effective_user
+    msg = update.message
+    if not OWNER_TELEGRAM_ID or not user or is_owner(user.id) or not msg:
+        return False
+    now = time.time()
+    recent = [t for t in _SUPPORT_RATE.get(user.id, []) if now - t < 600]
+    if len(recent) >= SUPPORT_MAX_PER_10MIN:
+        await msg.reply_text("⏳ Juda ko‘p xabar yubordingiz. Birozdan keyin yozing.")
+        return True
+    recent.append(now)
+    _SUPPORT_RATE[user.id] = recent
+    who = _person_name({"full_name": user.full_name, "username": user.username, "user_id": user.id})
+    try:
+        if msg.text:
+            sent = await context.bot.send_message(
+                OWNER_TELEGRAM_ID, f"✉️ {who} · ID {user.id}\n\n{msg.text}\n\n↩️ Javob berish uchun shu xabarga Reply qiling."
+            )
+            ids = [sent.message_id]
+        else:
+            head = await context.bot.send_message(
+                OWNER_TELEGRAM_ID, f"✉️ {who} · ID {user.id}\n↩️ Javob berish uchun pastdagi xabarga Reply qiling."
+            )
+            copied = await context.bot.copy_message(OWNER_TELEGRAM_ID, msg.chat_id, msg.message_id)
+            ids = [head.message_id, copied.message_id]
+        for mid in ids:
+            await db.support_link(int(mid), user.id)
+    except Exception:
+        logging.exception("Could not forward a user message to the owner")
+        await msg.reply_text("⚠️ Xabarni yuborib bo‘lmadi. Birozdan keyin qayta urinib ko‘ring.")
+        return True
+    context.user_data.pop("contact_mode", None)
+    await msg.reply_text("✅ Xabaringiz ma’muriyatga yuborildi. Javob shu yerga keladi.")
+    return True
+
+
+async def contact_media_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Photos, voice, video etc. in private chat: only meant for the administration."""
+    if context.user_data.get("contact_mode") or (
+        update.message and update.message.reply_to_message
+        and update.message.reply_to_message.from_user
+        and update.message.reply_to_message.from_user.id == context.bot.id
+    ):
+        await forward_to_owner(update, context)
+    else:
+        await update.message.reply_text(
+            "📄 Test uchun Word (.docx) yoki PDF fayl yuboring.\n"
+            f"Ma’muriyatga yozmoqchi bo‘lsangiz: «{BTN_CONTACT}» tugmasini bosing."
+        )
+
+
+async def contact_mode_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """While in contact mode, any text goes to the owner (before other text flows)."""
+    if not context.user_data.get("contact_mode"):
+        return
+    if (update.message.text or "").strip() in MENU_BUTTONS:
+        return
+    await forward_to_owner(update, context)
+    raise ApplicationHandlerStop
+
+
+async def owner_reply_capture(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Owner replies to a forwarded message -> the bot delivers it to that user."""
+    msg = update.message
+    if not msg.reply_to_message:
+        return
+    uid = await db.support_user_for(msg.reply_to_message.message_id)
+    if not uid:
+        return
+    try:
+        if msg.text:
+            await context.bot.send_message(uid, f"💬 Ma’muriyat javobi:\n\n{msg.text}")
+        else:
+            await context.bot.send_message(uid, "💬 Ma’muriyat javobi:")
+            await context.bot.copy_message(uid, msg.chat_id, msg.message_id)
+    except Forbidden:
+        await msg.reply_text("🚫 Bu foydalanuvchi botni bloklagan, javob yetib bormadi.")
+        try:
+            await db.mark_user_blocked(uid)
+        except Exception:
+            pass
+        raise ApplicationHandlerStop
+    except Exception:
+        logging.exception("Could not deliver owner reply")
+        await msg.reply_text("⚠️ Javobni yuborib bo‘lmadi.")
+        raise ApplicationHandlerStop
+    await msg.reply_text("✅ Javob yuborildi.")
+    raise ApplicationHandlerStop
+
+
 def build_telegram_application() -> Application:
     """Create the Telegram application without long polling."""
     if not TELEGRAM_TOKEN:
@@ -6222,10 +6369,23 @@ def build_telegram_application() -> Application:
     if OWNER_TELEGRAM_ID:
         app.add_handler(
             MessageHandler(filters.ChatType.PRIVATE & filters.User(OWNER_TELEGRAM_ID) & ~filters.StatusUpdate.ALL,
-                           broadcast_capture),
+                           owner_message_router),
             group=-3,
         )
     app.add_handler(CallbackQueryHandler(broadcast_callback, pattern=r"^bc:(send|cancel)$"))
+    app.add_handler(CallbackQueryHandler(contact_callback, pattern=r"^contact(_cancel)?$"))
+    # A user in "write to administration" mode: their text goes to the owner first.
+    app.add_handler(
+        MessageHandler(filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND, contact_mode_text),
+        group=-4,
+    )
+    app.add_handler(
+        MessageHandler(
+            filters.ChatType.PRIVATE
+            & (filters.PHOTO | filters.VOICE | filters.VIDEO | filters.VIDEO_NOTE | filters.AUDIO | filters.Sticker.ALL),
+            contact_media_handler,
+        )
+    )
     app.add_handler(CallbackQueryHandler(buy_pro_callback, pattern=r"^buy:\d+$"))
     app.add_handler(PreCheckoutQueryHandler(precheckout_handler))
     app.add_handler(MessageHandler(filters.SUCCESSFUL_PAYMENT, successful_payment_handler))
