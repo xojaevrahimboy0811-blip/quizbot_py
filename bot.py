@@ -5668,6 +5668,7 @@ async def send_admin_home(message):
         [InlineKeyboardButton("🆕 Oxirgi yaratilgan testlar", callback_data="adm:recent")],
         [InlineKeyboardButton("📢 Hammaga xabar yuborish", callback_data="adm:bcast"),
          InlineKeyboardButton("💰 To‘lovlar", callback_data="adm:pay")],
+        [InlineKeyboardButton("🗑 Oxirgi xabarni hammadan o‘chirish", callback_data="bc:delask")],
         [InlineKeyboardButton("📤 Ulashilgan testlar hisoboti", callback_data="menu_shared")],
         [InlineKeyboardButton("🔄 Yangilash", callback_data="adm:home")],
     ])
@@ -6047,7 +6048,7 @@ async def broadcast_capture(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     BROADCAST.update(waiting=False, draft=(update.message.chat_id, update.message.message_id))
     try:
-        targets = await db.broadcast_targets()
+        targets = [t for t in await db.broadcast_targets() if t != update.effective_user.id]
     except Exception:
         logging.exception("Broadcast targets failed")
         targets = []
@@ -6071,10 +6072,26 @@ async def broadcast_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
     if not is_owner(update.effective_user.id):
         await query.message.reply_text(ADMIN_ONLY)
         return
-    action = query.data.split(":")[1]
+    parts = query.data.split(":")
+    action = parts[1]
     if action == "cancel":
         BROADCAST.update(waiting=False, draft=None)
-        await query.message.reply_text("❌ Xabar yuborish bekor qilindi.")
+        await query.message.reply_text("❌ Bekor qilindi.")
+        return
+    if action == "delask":
+        await _broadcast_delete_ask(query.message)
+        return
+    if action == "del":
+        last = await db.broadcast_last()
+        if not last or last["id"] != int(parts[2]) or not last["deletable"]:
+            await query.message.reply_text("ℹ️ Bu xabarni endi o‘chirib bo‘lmaydi (allaqachon o‘chirilgan yoki 48 soat o‘tgan).")
+            return
+        try:
+            await query.edit_message_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+        await query.message.reply_text("⏳ O‘chirilyapti… tugagach hisobot keladi.")
+        context.application.create_task(_run_broadcast_delete(context.bot, query.message.chat_id, last["id"]))
         return
     if action == "send":
         draft = BROADCAST.get("draft")
@@ -6090,21 +6107,35 @@ async def broadcast_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
         context.application.create_task(_run_broadcast(context.bot, draft[0], draft[1]))
 
 
+_GONE_ERRORS = ("chat not found", "user is deactivated", "bot was blocked", "user not found")
+
+
 async def _run_broadcast(bot, from_chat_id: int, message_id: int):
-    sent = blocked = failed = 0
+    sent = blocked = 0
+    failures: List[Tuple[int, str]] = []
     started = time.time()
+    broadcast_id = None
     try:
-        targets = await db.broadcast_targets()
+        try:
+            broadcast_id = await db.broadcast_create()
+        except Exception:
+            logging.exception("Could not create broadcast record")
+        targets = [t for t in await db.broadcast_targets() if t != from_chat_id]
         for uid in targets:
             for attempt in range(3):
                 try:
-                    await bot.copy_message(
+                    copied = await bot.copy_message(
                         chat_id=uid, from_chat_id=from_chat_id, message_id=message_id,
-                        reply_markup=None if uid == from_chat_id else InlineKeyboardMarkup(
+                        reply_markup=InlineKeyboardMarkup(
                             [[InlineKeyboardButton("✉️ Javob yozish", callback_data="contact")]]
                         ),
                     )
                     sent += 1
+                    if broadcast_id:
+                        try:
+                            await db.broadcast_add_message(broadcast_id, uid, int(copied.message_id))
+                        except Exception:
+                            logging.exception("Could not store broadcast message id")
                     break
                 except RetryAfter as e:
                     await asyncio.sleep(float(getattr(e, "retry_after", 5)) + 1)
@@ -6115,23 +6146,91 @@ async def _run_broadcast(bot, from_chat_id: int, message_id: int):
                     except Exception:
                         pass
                     break
-                except Exception:
+                except Exception as e:
+                    reason = str(e) or type(e).__name__
+                    if any(g in reason.lower() for g in _GONE_ERRORS):
+                        failures.append((uid, reason))
+                        try:
+                            await db.mark_user_blocked(uid)  # never reachable: skip next time
+                        except Exception:
+                            pass
+                        break
                     if attempt == 2:
-                        failed += 1
+                        failures.append((uid, reason))
                     else:
                         await asyncio.sleep(1)
             await asyncio.sleep(0.05)  # ~20 messages/second, under Telegram's limit
     finally:
         BROADCAST["running"] = False
         mins = max(1, round((time.time() - started) / 60))
+        lines = [
+            f"📢 Xabar yuborish tugadi (~{mins} daq)",
+            "",
+            f"✅ Yetkazildi: {sent}",
+            f"🚫 Botni bloklagan: {blocked}",
+            f"⚠️ Xato: {len(failures)}",
+        ]
+        if failures:
+            try:
+                names = await db.users_brief([u for u, _ in failures])
+            except Exception:
+                names = {}
+            for uid, reason in failures[:15]:
+                who = _person_name(names.get(uid, {"user_id": uid}))
+                lines.append(f"• {who} · ID {uid} — {reason[:80]}")
+        if sent and broadcast_id:
+            lines += ["", "🗑 Kerak bo‘lsa, 48 soat ichida hammadan o‘chirish mumkin."]
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("🗑 Hammadan o‘chirish", callback_data="bc:delask")]]) \
+            if (sent and broadcast_id) else None
         try:
-            await bot.send_message(
-                from_chat_id,
-                f"📢 Xabar yuborish tugadi (~{mins} daq)\n\n"
-                f"✅ Yetkazildi: {sent}\n🚫 Botni bloklagan: {blocked}\n⚠️ Xato: {failed}",
-            )
+            await bot.send_message(from_chat_id, "\n".join(lines)[:3900], reply_markup=kb)
         except Exception:
             logging.exception("Could not send broadcast report")
+
+
+async def _broadcast_delete_ask(message):
+    last = await db.broadcast_last()
+    if not last:
+        await message.reply_text("ℹ️ O‘chiriladigan xabar yo‘q.")
+        return
+    if not last["deletable"]:
+        await message.reply_text("⌛ Oxirgi xabar 48 soatdan oldin yuborilgan — Telegram endi uni o‘chirishga ruxsat bermaydi.")
+        return
+    await message.reply_text(
+        f"🗑 {_fmt_dt(last['created_at'])} da yuborilgan xabar {last['sent']} kishining chatidan o‘chiriladi.\n"
+        "Buni qaytarib bo‘lmaydi. O‘chiraymi?",
+        reply_markup=InlineKeyboardMarkup([[
+            InlineKeyboardButton("🗑 Ha, o‘chirish", callback_data=f"bc:del:{last['id']}"),
+            InlineKeyboardButton("❌ Yo‘q", callback_data="bc:cancel"),
+        ]]),
+    )
+
+
+async def _run_broadcast_delete(bot, owner_chat: int, broadcast_id: int):
+    deleted = failed = 0
+    try:
+        await db.broadcast_mark_deleted(broadcast_id)
+        for item in await db.broadcast_messages_of(broadcast_id):
+            for attempt in range(3):
+                try:
+                    await bot.delete_message(chat_id=item["user_id"], message_id=item["message_id"])
+                    deleted += 1
+                    break
+                except RetryAfter as e:
+                    await asyncio.sleep(float(getattr(e, "retry_after", 5)) + 1)
+                except Exception:
+                    failed += 1  # already deleted by the user, or the user blocked the bot
+                    break
+            await asyncio.sleep(0.05)
+    finally:
+        try:
+            await bot.send_message(
+                owner_chat,
+                f"🗑 O‘chirish tugadi\n\n✅ O‘chirildi: {deleted}"
+                + (f"\n⚠️ O‘chirilmadi: {failed} (o‘zlari o‘chirgan yoki botni bloklagan)" if failed else ""),
+            )
+        except Exception:
+            logging.exception("Could not send delete report")
 
 
 # ---------------------------------------------------------------------------
@@ -6372,7 +6471,7 @@ def build_telegram_application() -> Application:
                            owner_message_router),
             group=-3,
         )
-    app.add_handler(CallbackQueryHandler(broadcast_callback, pattern=r"^bc:(send|cancel)$"))
+    app.add_handler(CallbackQueryHandler(broadcast_callback, pattern=r"^bc:(send|cancel|delask|del:\d+)$"))
     app.add_handler(CallbackQueryHandler(contact_callback, pattern=r"^contact(_cancel)?$"))
     # A user in "write to administration" mode: their text goes to the owner first.
     app.add_handler(
