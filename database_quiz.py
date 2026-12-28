@@ -190,6 +190,11 @@ async def init_pool() -> bool:
             CREATE INDEX IF NOT EXISTS idx_share_events_code
                 ON share_events(code, created_at DESC);
             ALTER TABLE quiz_shares ADD COLUMN IF NOT EXISTS notify BOOLEAN NOT NULL DEFAULT TRUE;
+            ALTER TABLE quizzes ADD COLUMN IF NOT EXISTS parser_method TEXT;
+            ALTER TABLE quizzes ADD COLUMN IF NOT EXISTS ai_recovered INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE quizzes ADD COLUMN IF NOT EXISTS problem_count INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE quizzes ADD COLUMN IF NOT EXISTS total_blocks INTEGER;
+            ALTER TABLE users ADD COLUMN IF NOT EXISTS last_seen_at TIMESTAMPTZ;
             """
         )
     logging.info("Persistent quiz database initialized.")
@@ -320,6 +325,10 @@ async def save_quiz(
     filename: str,
     questions: List[dict],
     display_name: Optional[str] = None,
+    parser_method: Optional[str] = None,
+    ai_recovered: int = 0,
+    problem_count: int = 0,
+    total_blocks: Optional[int] = None,
 ) -> Optional[Dict[str, Any]]:
     if not _POOL:
         return None
@@ -361,6 +370,13 @@ async def save_quiz(
                     name,
                     filename,
                     len(questions),
+                )
+
+            if parser_method is not None:
+                await conn.execute(
+                    "UPDATE quizzes SET parser_method=$1, ai_recovered=$2, problem_count=$3, total_blocks=$4 WHERE id=$5",
+                    str(parser_method)[:40], int(ai_recovered or 0), int(problem_count or 0),
+                    int(total_blocks) if total_blocks is not None else None, quiz_id,
                 )
 
             rows = []
@@ -1680,3 +1696,154 @@ async def get_share_person(quiz_id: int, user_id: int) -> Optional[Dict[str, Any
         "missed": [dict(m) for m in missed],
         "questions_seen": int(answered or 0),
     }
+
+
+
+# ---------------------------------------------------------------------------
+# Bot admin overview: users, the tests they made, activity.
+# ---------------------------------------------------------------------------
+
+async def touch_user(user_id: int, username: Optional[str], full_name: Optional[str]) -> None:
+    """Remember when someone last used the bot (cheap upsert)."""
+    if not _POOL:
+        return
+    async with _POOL.acquire() as conn:
+        await conn.execute(
+            """
+            INSERT INTO users (telegram_id, username, full_name, last_seen_at)
+            VALUES ($1, $2, $3, NOW())
+            ON CONFLICT (telegram_id) DO UPDATE
+            SET username=COALESCE(EXCLUDED.username, users.username),
+                full_name=COALESCE(EXCLUDED.full_name, users.full_name),
+                last_seen_at=NOW()
+            """,
+            user_id, username, full_name,
+        )
+
+
+def _own_quiz_filter(alias: str = "q") -> str:
+    # Copies received through a share link are not tests the person made.
+    return f"{alias}.source_filename NOT LIKE 'shared\\_%'"
+
+
+async def admin_overview() -> Dict[str, Any]:
+    if not _POOL:
+        return {}
+    own = _own_quiz_filter()
+    async with _POOL.acquire() as conn:
+        row = await conn.fetchrow(
+            f"""
+            SELECT
+              (SELECT COUNT(*) FROM users) AS users_total,
+              (SELECT COUNT(*) FROM users WHERE created_at >= NOW() - INTERVAL '1 day') AS users_today,
+              (SELECT COUNT(*) FROM users WHERE created_at >= NOW() - INTERVAL '7 days') AS users_week,
+              (SELECT COUNT(*) FROM users WHERE COALESCE(last_seen_at, updated_at) >= NOW() - INTERVAL '1 day') AS active_today,
+              (SELECT COUNT(*) FROM users WHERE COALESCE(last_seen_at, updated_at) >= NOW() - INTERVAL '7 days') AS active_week,
+              (SELECT COUNT(*) FROM users WHERE plan='pro' AND (pro_expires_at IS NULL OR pro_expires_at > NOW())) AS pro_users,
+              (SELECT COUNT(*) FROM quizzes q WHERE {own}) AS quizzes_total,
+              (SELECT COUNT(*) FROM quizzes q WHERE {own} AND q.created_at >= NOW() - INTERVAL '1 day') AS quizzes_today,
+              (SELECT COUNT(*) FROM quizzes q WHERE {own} AND q.created_at >= NOW() - INTERVAL '7 days') AS quizzes_week,
+              (SELECT COALESCE(SUM(question_count),0) FROM quizzes q WHERE {own}) AS questions_total,
+              (SELECT COUNT(*) FROM quizzes q WHERE NOT ({own})) AS shared_copies,
+              (SELECT COUNT(*) FROM attempts) AS attempts_total,
+              (SELECT COUNT(*) FROM attempts WHERE created_at >= NOW() - INTERVAL '1 day') AS attempts_today,
+              (SELECT COUNT(*) FROM attempts WHERE created_at >= NOW() - INTERVAL '7 days') AS attempts_week,
+              (SELECT COALESCE(SUM(import_count),0) FROM ai_monthly_usage
+                 WHERE month_start = date_trunc('month', NOW())::date) AS ai_imports_month
+            """
+        )
+    return dict(row)
+
+
+async def admin_users(offset: int = 0, limit: int = 10) -> Dict[str, Any]:
+    if not _POOL:
+        return {"total": 0, "users": []}
+    own = _own_quiz_filter()
+    async with _POOL.acquire() as conn:
+        total = await conn.fetchval("SELECT COUNT(*) FROM users")
+        rows = await conn.fetch(
+            f"""
+            SELECT u.telegram_id AS user_id, u.username, u.full_name, u.plan, u.pro_expires_at,
+                   u.created_at, COALESCE(u.last_seen_at, u.updated_at) AS last_seen,
+                   (SELECT COUNT(*) FROM quizzes q WHERE q.owner_id=u.telegram_id AND {own}) AS made,
+                   (SELECT COUNT(*) FROM attempts a WHERE a.user_id=u.telegram_id) AS attempts
+            FROM users u
+            ORDER BY COALESCE(u.last_seen_at, u.updated_at) DESC NULLS LAST, u.created_at DESC
+            OFFSET $1 LIMIT $2
+            """,
+            offset, limit,
+        )
+    return {"total": int(total or 0), "users": [dict(r) for r in rows]}
+
+
+async def admin_user_detail(user_id: int) -> Optional[Dict[str, Any]]:
+    if not _POOL:
+        return None
+    async with _POOL.acquire() as conn:
+        user = await conn.fetchrow(
+            """
+            SELECT telegram_id AS user_id, username, full_name, plan, pro_expires_at,
+                   created_at, COALESCE(last_seen_at, updated_at) AS last_seen
+            FROM users WHERE telegram_id=$1
+            """,
+            user_id,
+        )
+        if not user:
+            return None
+        quizzes = await conn.fetch(
+            """
+            SELECT q.id, q.name, q.source_filename, q.question_count, q.created_at, q.updated_at,
+                   q.parser_method, q.ai_recovered, q.problem_count, q.total_blocks,
+                   (SELECT COUNT(*) FROM attempts a WHERE a.quiz_id=q.id) AS attempts,
+                   s.code AS share_code, COALESCE(s.opens, 0) AS share_opens,
+                   (SELECT COUNT(*) FROM quizzes c
+                      WHERE s.code IS NOT NULL AND c.source_filename LIKE 'shared\\_' || s.code || '%') AS share_copies
+            FROM quizzes q
+            LEFT JOIN quiz_shares s ON s.quiz_id = q.id
+            WHERE q.owner_id=$1
+            ORDER BY q.created_at DESC
+            LIMIT 40
+            """,
+            user_id,
+        )
+        stats = await conn.fetchrow(
+            """
+            SELECT COUNT(*) AS attempts, COALESCE(ROUND(AVG(percent)),0) AS avg_percent,
+                   MAX(created_at) AS last_attempt
+            FROM attempts WHERE user_id=$1
+            """,
+            user_id,
+        )
+        ai = await conn.fetchrow(
+            """
+            SELECT COALESCE(SUM(import_count),0) AS imports, COALESCE(SUM(recovered_questions),0) AS recovered
+            FROM ai_monthly_usage WHERE user_id=$1
+            """,
+            user_id,
+        )
+    return {
+        "user": dict(user),
+        "quizzes": [dict(q) for q in quizzes],
+        "stats": dict(stats),
+        "ai": dict(ai),
+    }
+
+
+async def admin_recent_quizzes(limit: int = 15) -> List[Dict[str, Any]]:
+    if not _POOL:
+        return []
+    own = _own_quiz_filter()
+    async with _POOL.acquire() as conn:
+        rows = await conn.fetch(
+            f"""
+            SELECT q.id, q.name, q.source_filename, q.question_count, q.created_at,
+                   q.parser_method, q.ai_recovered, q.problem_count,
+                   u.telegram_id AS user_id, u.username, u.full_name
+            FROM quizzes q JOIN users u ON u.telegram_id = q.owner_id
+            WHERE {own}
+            ORDER BY q.created_at DESC
+            LIMIT $1
+            """,
+            limit,
+        )
+    return [dict(r) for r in rows]
