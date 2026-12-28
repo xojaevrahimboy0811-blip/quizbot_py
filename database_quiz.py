@@ -195,6 +195,17 @@ async def init_pool() -> bool:
             ALTER TABLE quizzes ADD COLUMN IF NOT EXISTS problem_count INTEGER NOT NULL DEFAULT 0;
             ALTER TABLE quizzes ADD COLUMN IF NOT EXISTS total_blocks INTEGER;
             ALTER TABLE users ADD COLUMN IF NOT EXISTS last_seen_at TIMESTAMPTZ;
+            ALTER TABLE users ADD COLUMN IF NOT EXISTS blocked_at TIMESTAMPTZ;
+
+            CREATE TABLE IF NOT EXISTS payments (
+                charge_id TEXT PRIMARY KEY,
+                user_id BIGINT NOT NULL REFERENCES users(telegram_id) ON DELETE CASCADE,
+                stars INTEGER NOT NULL,
+                days INTEGER NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                refunded_at TIMESTAMPTZ
+            );
+            CREATE INDEX IF NOT EXISTS idx_payments_user ON payments(user_id);
             """
         )
     logging.info("Persistent quiz database initialized.")
@@ -1014,7 +1025,7 @@ async def grant_pro(
                 pro_expires_at=GREATEST(
                     COALESCE(pro_expires_at, NOW()),
                     NOW()
-                ) + ($2::text || ' days')::interval,
+                ) + make_interval(days => $2::int),
                 updated_at=NOW()
             WHERE telegram_id=$1
             """,
@@ -1715,7 +1726,8 @@ async def touch_user(user_id: int, username: Optional[str], full_name: Optional[
             ON CONFLICT (telegram_id) DO UPDATE
             SET username=COALESCE(EXCLUDED.username, users.username),
                 full_name=COALESCE(EXCLUDED.full_name, users.full_name),
-                last_seen_at=NOW()
+                last_seen_at=NOW(),
+                blocked_at=NULL
             """,
             user_id, username, full_name,
         )
@@ -1749,7 +1761,13 @@ async def admin_overview() -> Dict[str, Any]:
               (SELECT COUNT(*) FROM attempts WHERE created_at >= NOW() - INTERVAL '1 day') AS attempts_today,
               (SELECT COUNT(*) FROM attempts WHERE created_at >= NOW() - INTERVAL '7 days') AS attempts_week,
               (SELECT COALESCE(SUM(import_count),0) FROM ai_monthly_usage
-                 WHERE month_start = date_trunc('month', NOW())::date) AS ai_imports_month
+                 WHERE month_start = date_trunc('month', NOW())::date) AS ai_imports_month,
+              (SELECT COUNT(*) FROM users WHERE blocked_at IS NOT NULL) AS blocked_users,
+              (SELECT COUNT(*) FROM payments WHERE refunded_at IS NULL
+                 AND created_at >= date_trunc('month', NOW())) AS payments_month,
+              (SELECT COALESCE(SUM(stars),0) FROM payments WHERE refunded_at IS NULL
+                 AND created_at >= date_trunc('month', NOW())) AS stars_month,
+              (SELECT COALESCE(SUM(stars),0) FROM payments WHERE refunded_at IS NULL) AS stars_total
             """
         )
     return dict(row)
@@ -1847,3 +1865,108 @@ async def admin_recent_quizzes(limit: int = 15) -> List[Dict[str, Any]]:
             limit,
         )
     return [dict(r) for r in rows]
+
+
+
+# ---------------------------------------------------------------------------
+# Telegram Stars payments and broadcasts.
+# ---------------------------------------------------------------------------
+
+async def record_payment(charge_id: str, user_id: int, stars: int, days: int,
+                         username: Optional[str] = None, full_name: Optional[str] = None) -> bool:
+    """
+    Store a successful payment and extend Pro in ONE transaction.
+    Returns False if this charge was already processed (Telegram may resend).
+    """
+    if not _POOL:
+        raise RuntimeError("Database is disabled")
+    await ensure_user(user_id, username, full_name)
+    async with _POOL.acquire() as conn:
+        async with conn.transaction():
+            inserted = await conn.fetchval(
+                """
+                INSERT INTO payments (charge_id, user_id, stars, days)
+                VALUES ($1, $2, $3, $4)
+                ON CONFLICT (charge_id) DO NOTHING
+                RETURNING 1
+                """,
+                charge_id, user_id, int(stars), int(days),
+            )
+            if not inserted:
+                return False
+            await conn.execute(
+                """
+                UPDATE users
+                SET plan='pro',
+                    pro_expires_at=GREATEST(COALESCE(pro_expires_at, NOW()), NOW())
+                                   + make_interval(days => $2::int),
+                    updated_at=NOW()
+                WHERE telegram_id=$1
+                """,
+                user_id, int(days),
+            )
+    return True
+
+
+async def get_payment(charge_id: str) -> Optional[Dict[str, Any]]:
+    if not _POOL:
+        return None
+    async with _POOL.acquire() as conn:
+        row = await conn.fetchrow("SELECT * FROM payments WHERE charge_id=$1", charge_id)
+    return dict(row) if row else None
+
+
+async def mark_payment_refunded(charge_id: str) -> Optional[Dict[str, Any]]:
+    """Mark refunded and take back the days it bought. Returns the payment."""
+    if not _POOL:
+        return None
+    async with _POOL.acquire() as conn:
+        async with conn.transaction():
+            row = await conn.fetchrow(
+                "UPDATE payments SET refunded_at=NOW() WHERE charge_id=$1 AND refunded_at IS NULL RETURNING *",
+                charge_id,
+            )
+            if not row:
+                return None
+            await conn.execute(
+                """
+                UPDATE users
+                SET pro_expires_at = pro_expires_at - make_interval(days => $2::int),
+                    plan = CASE WHEN pro_expires_at - make_interval(days => $2::int) > NOW()
+                                THEN plan ELSE 'free' END,
+                    updated_at = NOW()
+                WHERE telegram_id=$1 AND pro_expires_at IS NOT NULL
+                """,
+                row["user_id"], int(row["days"]),
+            )
+    return dict(row)
+
+
+async def recent_payments(limit: int = 15) -> List[Dict[str, Any]]:
+    if not _POOL:
+        return []
+    async with _POOL.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT p.*, u.username, u.full_name
+            FROM payments p JOIN users u ON u.telegram_id = p.user_id
+            ORDER BY p.created_at DESC LIMIT $1
+            """,
+            limit,
+        )
+    return [dict(r) for r in rows]
+
+
+async def broadcast_targets() -> List[int]:
+    if not _POOL:
+        return []
+    async with _POOL.acquire() as conn:
+        rows = await conn.fetch("SELECT telegram_id FROM users WHERE blocked_at IS NULL ORDER BY telegram_id")
+    return [int(r["telegram_id"]) for r in rows]
+
+
+async def mark_user_blocked(user_id: int) -> None:
+    if not _POOL:
+        return
+    async with _POOL.acquire() as conn:
+        await conn.execute("UPDATE users SET blocked_at=NOW() WHERE telegram_id=$1", user_id)
