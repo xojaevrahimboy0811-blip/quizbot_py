@@ -28,7 +28,10 @@ from telegram import (
     BotCommandScopeAllPrivateChats,
     BotCommandScopeAllGroupChats,
     BotCommandScopeChatMember,
+    BotCommandScopeChat,
     InputFile,
+    ReplyKeyboardMarkup,
+    KeyboardButton,
 )
 from telegram.ext import (
     Application,
@@ -37,6 +40,8 @@ from telegram.ext import (
     CallbackQueryHandler,
     PollAnswerHandler,
     ContextTypes,
+    TypeHandler,
+    ApplicationHandlerStop,
     filters,
 )
 
@@ -97,20 +102,51 @@ QUESTION_TRANSITION_DELAY = 1.0
 OWNER_TELEGRAM_ID = int(os.environ.get("OWNER_TELEGRAM_ID", "0") or 0)
 
 PRIVATE_COMMAND_MENU = [
-    BotCommand("start", "Bosh menyuni ochish"),
+    BotCommand("start", "Bosh menyu"),
     BotCommand("new", "Yangi test yuklash"),
-    BotCommand("quizzes", "Saqlangan testlarim"),
-    BotCommand("continue", "Oxirgi quizni davom ettirish"),
-    BotCommand("pause", "Faol quizni vaqtincha pauza qilish"),
-    BotCommand("resume", "Pauzadagi quizni davom ettirish"),
-    BotCommand("stop", "Faol quizni to‘liq to‘xtatish"),
-    BotCommand("progress", "Natijalarim"),
-    BotCommand("shared", "Ulashgan testlarim va hisobotlar"),
-    BotCommand("group", "Guruh quiz rejimi"),
-    BotCommand("settings", "Sozlamalar"),
-    BotCommand("plan", "Tarif holati"),
+    BotCommand("quizzes", "Testlarim"),
+    BotCommand("continue", "Davom ettirish"),
+    BotCommand("stop", "Testni to‘xtatish"),
     BotCommand("help", "Yordam"),
 ]
+
+# Only the bot admin sees these after '/'.
+OWNER_COMMAND_MENU = PRIVATE_COMMAND_MENU + [
+    BotCommand("admin", "Ma’muriyat: foydalanuvchilar va testlar"),
+    BotCommand("shared", "Ulashilgan testlar hisoboti"),
+    BotCommand("grantpro", "Pro berish: /grantpro ID kun"),
+    BotCommand("revokepro", "Pro’ni olish: /revokepro ID"),
+    BotCommand("dbstatus", "Baza holati"),
+    BotCommand("myid", "Telegram ID"),
+]
+
+# Persistent keyboard under the message box (private chats).
+BTN_NEW = "📄 Yangi test"
+BTN_QUIZZES = "📚 Testlarim"
+BTN_CONTINUE = "▶️ Davom etish"
+BTN_RESULTS = "📊 Natijalarim"
+BTN_SHARED = "📤 Ulashganlarim"
+BTN_SETTINGS = "⚙️ Sozlamalar"
+BTN_PLAN = "⭐ Pro"
+BTN_HELP = "❓ Yordam"
+BTN_ADMIN = "🛠 Ma’muriyat"
+MENU_BUTTONS = {BTN_NEW, BTN_QUIZZES, BTN_CONTINUE, BTN_RESULTS, BTN_SHARED,
+                BTN_SETTINGS, BTN_PLAN, BTN_HELP, BTN_ADMIN}
+
+
+def reply_menu(user_id: int) -> ReplyKeyboardMarkup:
+    rows = [
+        [KeyboardButton(BTN_NEW), KeyboardButton(BTN_QUIZZES)],
+        [KeyboardButton(BTN_CONTINUE), KeyboardButton(BTN_RESULTS)],
+        [KeyboardButton(BTN_SHARED), KeyboardButton(BTN_PLAN)],
+        [KeyboardButton(BTN_SETTINGS), KeyboardButton(BTN_HELP)],
+    ]
+    if is_owner(user_id):
+        rows.append([KeyboardButton(BTN_ADMIN)])
+    return ReplyKeyboardMarkup(
+        rows, resize_keyboard=True, is_persistent=True,
+        input_field_placeholder="Bo‘limni tanlang yoki test faylini yuboring",
+    )
 
 GROUP_COMMAND_MENU = [
     BotCommand("start", "Guruh menyusini ochish"),
@@ -762,7 +798,12 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if is_group_chat(chat):
         await send_group_home(update.message)
     else:
-        await send_home(update.message)
+        await update.message.reply_text(
+            "🎓 Testchi\n\n"
+            "📄 Test faylini (Word yoki PDF) yuboring — bot uni quizga aylantiradi.\n"
+            "Pastdagi menyudan kerakli bo‘limni tanlang.",
+            reply_markup=reply_menu(update.effective_user.id),
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -3204,6 +3245,10 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     full_name=user.full_name,
                     filename=filename,
                     questions=questions,
+                    parser_method=parser_method,
+                    ai_recovered=ai_recovered_count,
+                    problem_count=len(warnings),
+                    total_blocks=total_blocks,
                 )
                 if save_result:
                     session_data["saved_quiz_id"] = int(save_result["quiz_id"])
@@ -5363,6 +5408,11 @@ async def app_post_init(application: Application):
             GROUP_COMMAND_MENU,
             scope=BotCommandScopeAllGroupChats(),
         )
+        if OWNER_TELEGRAM_ID:
+            await application.bot.set_my_commands(
+                OWNER_COMMAND_MENU,
+                scope=BotCommandScopeChat(chat_id=OWNER_TELEGRAM_ID),
+            )
         logging.info("Telegram command menus configured.")
     except Exception:
         logging.exception("Could not configure Telegram command menus")
@@ -5483,6 +5533,244 @@ async def global_error_handler(update: object, context: ContextTypes.DEFAULT_TYP
         logging.exception("Xato xabarini yuborib bo‘lmadi")
 
 
+# ---------------------------------------------------------------------------
+# Persistent menu buttons + bot admin panel ("🛠 Ma’muriyat").
+# ---------------------------------------------------------------------------
+
+_LAST_TOUCH: Dict[int, float] = {}
+
+
+async def touch_user_activity(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Record 'last seen' at most once per 10 minutes per user. Never blocks handlers."""
+    user = update.effective_user
+    if not user or not db.is_enabled():
+        return
+    now = time.time()
+    if now - _LAST_TOUCH.get(user.id, 0) < 600:
+        return
+    _LAST_TOUCH[user.id] = now
+    try:
+        await db.touch_user(user.id, user.username, user.full_name)
+    except Exception:
+        logging.exception("Could not record user activity")
+
+
+async def menu_button_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Buttons of the persistent keyboard arrive as plain text."""
+    text = (update.message.text or "").strip()
+    uid = update.effective_user.id
+    if text == BTN_NEW:
+        await new_command(update, context)
+    elif text == BTN_QUIZZES:
+        await quizzes_command(update, context)
+    elif text == BTN_CONTINUE:
+        await continue_command(update, context)
+    elif text == BTN_RESULTS:
+        await progress_command(update, context)
+    elif text == BTN_SHARED:
+        await my_shares(update, context)
+    elif text == BTN_SETTINGS:
+        await settings_command(update, context)
+    elif text == BTN_PLAN:
+        await plan_command(update, context)
+    elif text == BTN_HELP:
+        await help_command(update, context)
+    elif text == BTN_ADMIN:
+        if is_owner(uid):
+            await send_admin_home(update.message)
+        else:
+            await update.message.reply_text(ADMIN_ONLY, reply_markup=reply_menu(uid))
+    raise ApplicationHandlerStop
+
+
+def _source_label(q: Dict) -> str:
+    fn = (q.get("source_filename") or "").lower()
+    if fn.startswith("shared_"):
+        return "🔗 ulashilgan testdan olingan"
+    if fn.endswith(".docx"):
+        kind = "📝 Word"
+    elif fn.endswith(".pdf"):
+        kind = "📕 PDF"
+    else:
+        kind = "📄 fayl"
+    method = (q.get("parser_method") or "").strip()
+    if method:
+        kind += f" · {method}"
+    if q.get("ai_recovered"):
+        kind += f" · AI {q['ai_recovered']} ta tikladi"
+    return kind
+
+
+def _plan_label(u: Dict) -> str:
+    if (u.get("plan") or "") == "pro":
+        exp = u.get("pro_expires_at")
+        return f"⭐ Pro (gacha {_fmt_dt(exp)})" if exp else "⭐ Pro"
+    return "Bepul"
+
+
+ADMIN_USERS_PER_PAGE = 10
+
+
+async def send_admin_home(message):
+    try:
+        o = await db.admin_overview()
+    except Exception:
+        logging.exception("Admin overview failed")
+        await message.reply_text("❌ Hisobotni olishda xato bo‘ldi.")
+        return
+    text = (
+        "🛠 Ma’muriyat\n\n"
+        "👥 Foydalanuvchilar\n"
+        f"• Jami: {o.get('users_total', 0)}  ·  ⭐ Pro: {o.get('pro_users', 0)}\n"
+        f"• Yangi: bugun {o.get('users_today', 0)}, 7 kunda {o.get('users_week', 0)}\n"
+        f"• Faol: bugun {o.get('active_today', 0)}, 7 kunda {o.get('active_week', 0)}\n\n"
+        "📚 Yaratilgan testlar\n"
+        f"• Jami: {o.get('quizzes_total', 0)} ta ({o.get('questions_total', 0)} savol)\n"
+        f"• Bugun {o.get('quizzes_today', 0)}, 7 kunda {o.get('quizzes_week', 0)}\n"
+        f"• Ulashish orqali olingan nusxalar: {o.get('shared_copies', 0)}\n\n"
+        "📝 Ishlangan bo‘limlar\n"
+        f"• Jami: {o.get('attempts_total', 0)}  ·  bugun {o.get('attempts_today', 0)}, 7 kunda {o.get('attempts_week', 0)}\n\n"
+        f"🤖 AI bilan yuklashlar (shu oy): {o.get('ai_imports_month', 0)}"
+    )
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("👥 Foydalanuvchilar", callback_data="adm:users:0")],
+        [InlineKeyboardButton("🆕 Oxirgi yaratilgan testlar", callback_data="adm:recent")],
+        [InlineKeyboardButton("📤 Ulashilgan testlar hisoboti", callback_data="menu_shared")],
+        [InlineKeyboardButton("🔄 Yangilash", callback_data="adm:home")],
+    ])
+    await message.reply_text(text, reply_markup=kb)
+
+
+async def admin_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_owner(update.effective_user.id):
+        await update.message.reply_text(ADMIN_ONLY)
+        return
+    await send_admin_home(update.message)
+
+
+async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    try:
+        await query.answer()
+    except Exception:
+        pass
+    if not is_owner(update.effective_user.id):
+        await query.message.reply_text(ADMIN_ONLY)
+        return
+    parts = query.data.split(":")
+    action = parts[1]
+    try:
+        if action == "home":
+            await send_admin_home(query.message)
+        elif action == "users":
+            await _admin_users_page(query.message, int(parts[2]))
+        elif action == "u":
+            await _admin_user_page(query.message, int(parts[2]))
+        elif action == "recent":
+            await _admin_recent(query.message)
+    except Exception:
+        logging.exception("Admin panel failed")
+        await query.message.reply_text("❌ Hisobotni olishda xato bo‘ldi.")
+
+
+async def _admin_users_page(message, page: int):
+    page = max(0, page)
+    data = await db.admin_users(page * ADMIN_USERS_PER_PAGE, ADMIN_USERS_PER_PAGE)
+    total = data["total"]
+    pages = max(1, -(-total // ADMIN_USERS_PER_PAGE))
+    lines = [
+        f"👥 Foydalanuvchilar — {total} ta",
+        "Oxirgi faol bo‘lganlar tepada. Kimnidir tanlang:",
+        "",
+        "Belgilar: 📚 yaratgan testlari · 📝 ishlagan bo‘limlari",
+    ]
+    rows = []
+    for u in data["users"]:
+        star = "⭐ " if (u.get("plan") == "pro") else ""
+        label = f"{star}{_person_name(u)[:26]} · 📚{u['made']} · 📝{u['attempts']}"
+        rows.append([InlineKeyboardButton(label, callback_data=f"adm:u:{u['user_id']}")])
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton("⬅️", callback_data=f"adm:users:{page - 1}"))
+    nav.append(InlineKeyboardButton(f"{page + 1}/{pages}", callback_data=f"adm:users:{page}"))
+    if page < pages - 1:
+        nav.append(InlineKeyboardButton("➡️", callback_data=f"adm:users:{page + 1}"))
+    rows.append(nav)
+    rows.append([InlineKeyboardButton("🛠 Ma’muriyat", callback_data="adm:home")])
+    await message.reply_text("\n".join(lines), reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def _admin_user_page(message, user_id: int):
+    d = await db.admin_user_detail(user_id)
+    if not d:
+        await message.reply_text("❌ Foydalanuvchi topilmadi.")
+        return
+    u, st, ai = d["user"], d["stats"], d["ai"]
+    own = [q for q in d["quizzes"] if not (q.get("source_filename") or "").startswith("shared_")]
+    got = [q for q in d["quizzes"] if (q.get("source_filename") or "").startswith("shared_")]
+    lines = [
+        f"👤 {_person_name(u)}",
+        f"🆔 {u['user_id']}  ·  {_plan_label(u)}",
+        f"📅 Qo‘shilgan: {_fmt_dt(u.get('created_at'))}  ·  oxirgi faollik: {_fmt_dt(u.get('last_seen'))}",
+        f"📝 Ishlagan bo‘limlari: {st.get('attempts', 0)}  ·  o‘rtacha {st.get('avg_percent', 0)}%"
+        + (f"  ·  oxirgisi {_fmt_dt(st.get('last_attempt'))}" if st.get("last_attempt") else ""),
+        f"🤖 AI bilan yuklagan: {ai.get('imports', 0)} marta ({ai.get('recovered', 0)} savol tiklangan)",
+        "",
+        f"📚 O‘zi yaratgan testlar: {len(own)}",
+    ]
+    if not own:
+        lines.append("— hali test yaratmagan")
+    for i, q in enumerate(own[:15], 1):
+        extra = []
+        if q.get("problem_count"):
+            extra.append(f"⚠️ {q['problem_count']} muammoli")
+        if q.get("attempts"):
+            extra.append(f"📝 {q['attempts']} marta ishlangan")
+        if q.get("share_code"):
+            extra.append(f"🔗 ulashgan: {q['share_opens']} ochildi, {q['share_copies']} kishi oldi")
+        lines.append(
+            f"\n{i}. {q['name'][:60]}\n"
+            f"   ❓ {q['question_count']} savol · {_fmt_dt(q.get('created_at'))}\n"
+            f"   {_source_label(q)}"
+            + (f"\n   " + " · ".join(extra) if extra else "")
+        )
+    if len(own) > 15:
+        lines.append(f"\n… yana {len(own) - 15} ta test")
+    if got:
+        lines.append(f"\n🔗 Boshqalardan olgan testlari: {len(got)}")
+        for q in got[:5]:
+            lines.append(f"• {q['name'][:60]} — {q['question_count']} savol")
+    rows = []
+    for q in own[:15]:
+        if q.get("share_code"):
+            rows.append([InlineKeyboardButton(f"📊 Kim ishladi: {q['name'][:30]}", callback_data=f"pshrep:{q['id']}")])
+    rows.append([InlineKeyboardButton("⬅️ Foydalanuvchilar", callback_data="adm:users:0"),
+                 InlineKeyboardButton("🛠 Ma’muriyat", callback_data="adm:home")])
+    await message.reply_text("\n".join(lines)[:3900], reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def _admin_recent(message):
+    items = await db.admin_recent_quizzes(15)
+    lines = ["🆕 Oxirgi yaratilgan testlar", ""]
+    rows = []
+    if not items:
+        lines.append("Hali test yaratilmagan.")
+    seen = set()
+    for i, q in enumerate(items, 1):
+        lines.append(
+            f"{i}. {q['name'][:50]} — {q['question_count']} savol\n"
+            f"   👤 {_person_name(q)} · {_fmt_dt(q.get('created_at'))}\n"
+            f"   {_source_label(q)}"
+            + (f" · ⚠️ {q['problem_count']} muammoli" if q.get("problem_count") else "")
+        )
+        if q["user_id"] not in seen and len(rows) < 8:
+            seen.add(q["user_id"])
+            rows.append([InlineKeyboardButton(f"👤 {_person_name(q)[:35]}", callback_data=f"adm:u:{q['user_id']}")])
+    rows.append([InlineKeyboardButton("🛠 Ma’muriyat", callback_data="adm:home")])
+    await message.reply_text("\n".join(lines)[:3900], reply_markup=InlineKeyboardMarkup(rows))
+
+
+
 def build_telegram_application() -> Application:
     """Create the Telegram application without long polling."""
     if not TELEGRAM_TOKEN:
@@ -5490,7 +5778,17 @@ def build_telegram_application() -> Application:
 
     app = Application.builder().token(TELEGRAM_TOKEN).build()
 
+    # Runs before everything else; only records "last seen".
+    app.add_handler(TypeHandler(Update, touch_user_activity), group=-2)
+    # Persistent keyboard buttons (private chats) take priority over free text.
+    app.add_handler(
+        MessageHandler(filters.ChatType.PRIVATE & filters.Text(sorted(MENU_BUTTONS)), menu_button_router),
+        group=-1,
+    )
+
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("admin", admin_command))
+    app.add_handler(CallbackQueryHandler(admin_callback, pattern=r"^adm:(home|recent|users:\d+|u:\d+)$"))
     app.add_handler(CommandHandler("new", new_command))
     app.add_handler(CommandHandler("quizzes", quizzes_command))
     app.add_handler(CommandHandler("continue", continue_command))
